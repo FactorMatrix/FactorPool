@@ -6,6 +6,7 @@ import UiIcon from "./components/UiIcon.vue";
 import WorkspaceSettings from "./components/WorkspaceSettings.vue";
 import SimulationResults from "./components/SimulationResults.vue";
 import TutorialPanel from "./components/TutorialPanel.vue";
+import ComputeWorkbench from "./components/ComputeWorkbench.vue";
 import { api } from "./api";
 const source = ref(""), name = ref("20日低成交量因子");
 const defaults = () => ({
@@ -721,7 +722,9 @@ onBeforeUnmount(() => {
     <section v-else-if="tab === 'learn'" class="documentation-page">
       <TutorialPanel :operators="operators" />
     </section>
-    <section v-else-if="tab === 'data'" class="page" aria-label="数据"></section>
+    <section v-else-if="tab === 'data'" class="page" aria-label="数据">
+      <ComputeWorkbench />
+    </section>
     <footer v-if="!['research', 'learn', 'data'].includes(tab)">
       <span>FactorPool / Research workspace</span
       ><span>PythonIndicator · FT C++ Core · PostgreSQL</span>
