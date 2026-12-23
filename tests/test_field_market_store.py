@@ -233,7 +233,7 @@ class FieldMarketDatabaseTests(unittest.TestCase):
         self.assertNotEqual(first['snapshot_id'],second['snapshot_id'])
         self.assert_parent_unchanged()
 
-    def test_extending_prepared_snapshot_reuses_published_rq_and_inherited_fields(self):
+    def test_extending_prepared_snapshot_reuses_published_return_adj_and_inherited_fields(self):
         capitalization = np.arange(12, dtype='<f8').reshape(6, 2)
         capitalization[0] = [np.nan, -0.0]
         prepared = self.prepare(factor_inputs={'capitalization': capitalization})['snapshot_id']

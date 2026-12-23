@@ -1,50 +1,60 @@
-# FactorPool FQDB 数据接入与基础计算实现说明（V1.0）
+# FactorPool 统一 FQDB 数据与计算架构说明
 
-本文档说明 `feat/fqdb-compute-standard` 分支中落地的 FreeQuantDB（FQDB）直接接入层、基础财务与时序计算引擎、导出器、HTTP 工作台 API 及错误码契约。
+## 1. 模块架构
 
-## 1. 模块目录
+FactorPool 以 FreeQuantDB (FQDB) 作为唯一原始数据源，通过统一的数据访问层服务于：
+1. **因子研究与回测引擎**（`factorpool.runner`、`factorpool.data.factor_bridge` 及 PostgreSQL 计算矩阵）
+2. **数据与 PIT 基础计算引擎**（`factorpool.compute` 与多格式导出 `factorpool.exporters`）
+3. **现有服务与网关链路**（前端 `ComputeWorkbench` -> Java `Api.java` -> gRPC `DataService` -> Python `factorpool.data` / `factorpool.compute`）
 
 ```text
 src/factorpool/
-├── fqdb/
-│   ├── errors.py        # 统一错误码与结构化异常 FactorPoolComputeError
-│   ├── semantics.py     # 基于 FQDB schema.json 的字段语义分类
-│   ├── catalog.py       # Catalog v6 发现、可用性检查与本地 Parquet 直读
-│   └── query.py         # 统一数据访问层（原始查询、PIT 财务加载、多数据集显式对齐）
+├── data/
+│   ├── fqdb/              # FQDB 适配器层（优先复用 fqdb SDK，离线回退本地 Catalog v6 + PyArrow 谓词下推）
+│   ├── catalog.py         # 统一数据集与字段发现
+│   ├── reader.py          # 列裁剪与区间读取
+│   ├── calendar.py        # 规范交易日历、分钟时间戳轴与月频偏移
+│   ├── pit.py             # 财务时点 (PIT) 披露与修正版本隔离
+│   ├── alignment.py       # 显式多数据集对齐与事件表重复键防护
+│   ├── factor_bridge.py   # 因子研究引擎统一数据桥接
+│   ├── semantics.py       # 字段流量/存量/比率语义规则
+│   └── errors.py          # 15 个结构化错误码与异常契约
 ├── compute/
-│   ├── spec.py          # 结构化计算配置、后缀规则、0 起始偏移与规范命名
-│   ├── financial.py     # PIT 财报口径（LF/MRQ/TTM/LYR/YTD）与期间偏移
-│   ├── growth.py        # 增长率（YOY/QOQ/MOM，有符号分母、小数输出）
-│   ├── expression.py    # AST 安全四则运算校验与求值（禁止 eval/函数调用）
-│   ├── engine.py        # ComputeEngine 统一编排、覆盖反馈与 NULL 统计
-│   └── http_api.py      # FastAPI 工作台路由（/api/fqdb/*）
+│   ├── spec.py            # 强类型计算配置与后缀校验
+│   ├── result.py          # 计算结果与预览模型
+│   ├── financial.py       # FactorPool 标准财务口径 (_lf/_mrq/_ttm/_lyr/_ytd)
+│   ├── lag.py             # 通用非财务序列历史偏移 (_n)，自动向前回读
+│   ├── growth.py          # 增长率 (_yoy/_qoq/_mom)
+│   ├── expression.py      # 安全 AST 四则运算（禁 eval/函数/条件，强制 lowercase snake_case 别名）
+│   └── engine.py          # 计算调度编排
 └── exporters/
-    └── exporter.py      # CSV / Parquet / Excel (.xlsx) / Stata (.dta) 导出
-frontend/src/components/
-└── ComputeWorkbench.vue # 挂载在 App.vue 数据页签的计算工作台
+    └── exporter.py        # CSV / Parquet / Excel(.xlsx) / Stata(.dta) 导出
 ```
 
-## 2. 标准错误码对照
+## 2. 接口链路（复用现有 gRPC 与 Java 网关）
+
+无需部署独立 HTTP 服务，所有工作台接口通过现有 Java 网关与 gRPC `DataService` 透传：
+- `GET /api/fqdb/catalog` -> `DataService.FqdbCatalog`
+- `POST /api/fqdb/preview` -> `DataService.FqdbPreview`
+- `POST /api/fqdb/compute` -> `DataService.FqdbCompute`
+- `POST /api/fqdb/export` -> `DataService.FqdbExport`
+
+## 3. 错误码速查
 
 | 错误码 | 触发场景 |
-|---|---|
-| `DATASET_NOT_FOUND` | 请求的数据集在当前 FQDB Catalog 中不存在 |
-| `FIELD_NOT_FOUND` | 请求的字段不在数据集声明中 |
-| `AMBIGUOUS_FIELD` | 多数据集关联存在未消歧的同名列 |
-| `INVALID_FIELD_SEMANTICS` | 非数值/未知语义字段请求数值计算、存量字段请求 `_ytd`、累计流量 `_lf/_ytd` 请求 `_qoq` |
-| `INVALID_COMPUTE_SPEC` | 未注册后缀、负数或小数偏移、非月频使用 `_mom`、非财务表使用财务口径 |
-| `INVALID_EXPRESSION` | 四则运算语法错误、未注册变量或禁用语法（函数调用/条件/属性等） |
-| `INVALID_ALIAS` | 非小写 `snake_case` 别名，或 Stata 导出字段超 32 字符/命中保留字 |
-| `DUPLICATE_FIELD` | 输出字段名或表达式别名冲突 |
-| `INVALID_QUERY` | 日期区间倒挂、无效分页、无标的数据集传标的过滤或不支持的导出格式 |
-| `INVALID_ALIGNMENT` | 多数据集缺少显式关联键，或副表在关联键上存在同键多记录 |
-| `DATA_NOT_AVAILABLE` | Catalog 已声明非空数据包但本地 Parquet 尚未下载（不自动下载） |
-| `DATA_READ_ERROR` | Catalog 索引、包元数据或本地 Parquet 文件损坏/缺失声明列 |
-| `PIT_UNAVAILABLE` | 严格 PIT 模式下数据集缺少 `report_period_end` / `disclosed_on` |
-| `RESOURCE_LIMIT` | 查询结果超过行数上限 |
-| `TASK_CANCELLED` | 任务被取消 |
-
-## 3. 已知边界与部署集成说明
-
-- **Java Spring 网关代理**：本次已提供 Python FastAPI 路由（`factorpool.compute.http_api:create_app`）与前端 Vue 组件（`ComputeWorkbench.vue`），后续在 `compose.yaml` 或 `backend/Api.java` 中将 `/api/fqdb/**` 转发至该服务即可在完整容器栈中直连。
-- **真实数据验证范围**：Catalog 自动发现已在 `FactorMatrix/FreeQuantDB` 实际 15 个 Catalog v6 数据集上验证；Parquet 读取、PIT 修订隔离、口径计算、增长率、表达式与四格式导出已在符合 FQDB Catalog v6 结构的自动化测试夹具中全量验证。
+| --- | --- |
+| `DATASET_NOT_FOUND` | 请求的数据集在 Catalog 中不存在 |
+| `FIELD_NOT_FOUND` | 请求的字段在目标数据集中不存在 |
+| `AMBIGUOUS_FIELD` | 跨数据集字段引用存在歧义 |
+| `INVALID_FIELD_SEMANTICS` | 对存量/比率/非数值/未知语义字段使用了不合法的口径或增长率 |
+| `INVALID_COMPUTE_SPEC` | 财务口径用于非财务表，或频率与 `_qoq`/`_mom` 不匹配 |
+| `INVALID_EXPRESSION` | 表达式含非四则运算语法、函数调用、条件分支或未声明引用 |
+| `INVALID_ALIAS` | 别名不满足 `lowercase_snake_case` 或违反 Stata 变量名限制 |
+| `DUPLICATE_FIELD` | 输出列名或表达式别名重复 |
+| `INVALID_QUERY` | 日期区间倒挂或必要查询参数缺失 |
+| `INVALID_ALIGNMENT` | 对齐键缺失或右表（如事件表）在对齐键上存在重复记录 |
+| `DATA_NOT_AVAILABLE` | 所需周期包未在本地就绪（禁止自动下载） |
+| `DATA_READ_ERROR` | 本地 Parquet 文件损坏或 Catalog JSON 无法解析 |
+| `PIT_UNAVAILABLE` | 财务表缺少 `disclosed_on` 或 `report_period_end` |
+| `RESOURCE_LIMIT` | 超出系统资源限制 |
+| `TASK_CANCELLED` | 计算任务被取消 |
