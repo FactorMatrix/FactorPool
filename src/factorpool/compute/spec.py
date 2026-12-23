@@ -8,8 +8,8 @@ from enum import Enum
 import re
 from typing import Any
 
-from factorpool.fqdb.errors import ErrorCode, FactorPoolComputeError
-from factorpool.fqdb.semantics import FieldMetadata, FieldSemantics
+from factorpool.data.errors import ErrorCode, FactorPoolComputeError
+from factorpool.data.semantics import FieldMetadata, FieldSemantics
 
 
 class FinancialBasis(str, Enum):
@@ -267,12 +267,14 @@ class ExpressionSpec:
 class ComputeRequest:
     """Top-level structured compute request."""
 
-    primary_dataset: str
     fields: tuple[ComputeFieldSpec, ...] = ()
     expressions: tuple[ExpressionSpec, ...] = ()
-    instruments: tuple[str, ...] | None = None
+    primary_dataset: str | None = None
+    instruments: tuple[str, ...] | list[str] | None = None
     start_date: str | date | None = None
     end_date: str | date | None = None
+    as_of_date: str | date | None = None
+    align_on: tuple[str, ...] = ()
     output_frequency: str | None = None
     availability_rule: AvailabilityRule = AvailabilityRule.NEXT_TRADING_DAY
     strict_pit: bool = True
@@ -280,10 +282,12 @@ class ComputeRequest:
     max_rows: int = 1_000_000
 
     def __post_init__(self) -> None:
+        if not self.primary_dataset and self.fields:
+            object.__setattr__(self, "primary_dataset", self.fields[0].dataset)
         if not self.primary_dataset:
             raise FactorPoolComputeError(
                 ErrorCode.INVALID_QUERY,
-                "必须指定主数据集 primary_dataset",
+                "必须指定主数据集 primary_dataset 或至少一个字段",
             )
         if not self.fields and not self.expressions:
             raise FactorPoolComputeError(

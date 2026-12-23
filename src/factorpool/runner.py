@@ -189,6 +189,11 @@ def run(directory, *, factory=None):
         from .adapter import indicator_fields
         payload = load(data, max(1, warmup + simulation_warmup), max(horizons)*decay_steps,
                        fields=indicator_fields(indicator), **extra)
+    elif provider == "fqdb":
+        from .data.factor_bridge import load_factor_market
+        from .adapter import indicator_fields
+        payload = load_factor_market(data, max(1, warmup + simulation_warmup), max(horizons)*decay_steps,
+                                     fields=indicator_fields(indicator))
     else:
         raise ValueError(f"Unknown/unconfigured provider: {provider}")
     timings["read"] = time.perf_counter() - checkpoint

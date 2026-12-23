@@ -9,7 +9,7 @@ import re
 import pandas as pd
 
 from factorpool.compute.engine import ComputeResult
-from factorpool.fqdb.errors import ErrorCode, FactorPoolComputeError
+from factorpool.data.errors import ErrorCode, FactorPoolComputeError
 
 STATA_NAME_PATTERN = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 STATA_RESERVED_WORDS = frozenset({
@@ -63,8 +63,8 @@ def validate_stata_columns(columns: list[str]) -> None:
         seen_lower.add(lowered)
 
 
-def export_result(
-    result: ComputeResult,
+def export_dataframe(
+    df: pd.DataFrame,
     fmt: str,
     target: str | Path | None = None,
 ) -> bytes:
@@ -81,7 +81,7 @@ def export_result(
             hint=f"支持格式: {', '.join(sorted(SUPPORTED_FORMATS))}",
         )
 
-    df = result.data.copy()
+    df = df.copy()
     buf = BytesIO()
 
     if norm_fmt == "csv":
@@ -99,9 +99,10 @@ def export_result(
         stata_df = df.copy()
         for col in stata_df.columns:
             if pd.api.types.is_object_dtype(stata_df[col]):
-                # Convert Python date objects cleanly for Stata export.
                 sample = stata_df[col].dropna()
-                if not sample.empty and hasattr(sample.iloc[0], "isoformat"):
+                if sample.empty:
+                    stata_df[col] = pd.Series(float("nan"), index=stata_df.index, dtype="float64")
+                elif hasattr(sample.iloc[0], "isoformat"):
                     stata_df[col] = pd.to_datetime(stata_df[col])
         stata_df.to_stata(buf, write_index=False, version=118)
         payload = buf.getvalue()
@@ -114,3 +115,12 @@ def export_result(
         out_path.write_bytes(payload)
 
     return payload
+
+
+def export_result(
+    result: ComputeResult,
+    fmt: str,
+    target: str | Path | None = None,
+) -> bytes:
+    """Export ComputeResult via export_dataframe."""
+    return export_dataframe(result.data, fmt, target=target)

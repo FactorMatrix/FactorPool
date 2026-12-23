@@ -8,7 +8,7 @@ from typing import Mapping, Set
 import numpy as np
 import pandas as pd
 
-from factorpool.fqdb.errors import ErrorCode, FactorPoolComputeError
+from factorpool.data.errors import ErrorCode, FactorPoolComputeError
 
 
 _ALLOWED_BINOPS = (ast.Add, ast.Sub, ast.Mult, ast.Div)

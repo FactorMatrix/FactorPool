@@ -1,18 +1,18 @@
-"""FactorPool basic compute package (financial bases, lags, growth rates, safe arithmetic)."""
+"""FactorPool compute package exports."""
 
-from .engine import ComputeEngine, ComputeResult
+from .engine import ComputeEngine
 from .expression import evaluate_expression, parse_and_validate_expression
 from .financial import (
-    build_pit_period_map,
+    compute_financial_series,
     compute_mrq_at_quarter,
-    compute_series_lag,
     compute_ttm_at_quarter,
-    compute_ytd_at_quarter,
-    evaluate_financial_basis_value,
-    fiscal_quarter_of,
-    shift_fiscal_quarter,
+    evaluate_financial_at_asof,
+    financial_history_start_date,
+    required_financial_lookback_days,
 )
 from .growth import compute_growth_scalar, compute_growth_series, growth_comparison_offset_delta
+from .lag import compute_non_financial_lag, required_non_financial_lag_periods
+from .result import ColumnMeta, ComputeResult
 from .spec import (
     AvailabilityRule,
     ComputeFieldSpec,
@@ -26,6 +26,7 @@ from .spec import (
 
 __all__ = [
     "AvailabilityRule",
+    "ColumnMeta",
     "ComputeEngine",
     "ComputeFieldSpec",
     "ComputeRequest",
@@ -33,19 +34,19 @@ __all__ = [
     "ExpressionSpec",
     "FinancialBasis",
     "GrowthType",
-    "build_pit_period_map",
+    "compute_financial_series",
     "compute_growth_scalar",
     "compute_growth_series",
     "compute_mrq_at_quarter",
-    "compute_series_lag",
+    "compute_non_financial_lag",
     "compute_ttm_at_quarter",
-    "compute_ytd_at_quarter",
     "evaluate_expression",
-    "evaluate_financial_basis_value",
-    "fiscal_quarter_of",
+    "evaluate_financial_at_asof",
+    "financial_history_start_date",
     "growth_comparison_offset_delta",
     "parse_and_validate_expression",
-    "shift_fiscal_quarter",
+    "required_financial_lookback_days",
+    "required_non_financial_lag_periods",
     "validate_alias",
     "validate_offset",
 ]
