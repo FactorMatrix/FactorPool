@@ -158,7 +158,7 @@ def prepare_snapshot(source_snapshot_id, *, connection=None, source=None, factor
     derivation = dict(kernel_abi=KERNEL_ABI, return_policy=return_policy(),
                       adjustment_policy=adjustment_policy())
     prepared_parent = parent_manifest.get("storage_format") == STORAGE_FORMAT
-    reuse_rq = prepared_parent and all(
+    reuse_return_adj = prepared_parent and all(
         parent_manifest.get(key) == value
         and parent_manifest.get("derivation_identity", {}).get(key) == value
         for key, value in derivation.items())
@@ -183,7 +183,7 @@ def prepare_snapshot(source_snapshot_id, *, connection=None, source=None, factor
         parent_snapshot_id=parent["snapshot_id"],
         derivation_identity=identity_description, field_catalog=catalog, field_blocks=[],
         layout="field,date,symbol", dtype="per-field", fields=list(FIELDS))
-    if reuse_rq and not supplied:
+    if reuse_return_adj and not supplied:
         # The same input and derivation already have a published identity.
         identity = parent["snapshot_id"]
         manifest = parent_manifest
@@ -214,19 +214,19 @@ def prepare_snapshot(source_snapshot_id, *, connection=None, source=None, factor
             return dict(snapshot_id=identity, parent_snapshot_id=old_manifest["parent_snapshot_id"],
                         dates=len(dates), symbols=len(symbols), blocks=len(records),
                         field_blocks=len(expected), created=False, elapsed=time.perf_counter()-started)
-        if reuse_rq and not supplied:
+        if reuse_return_adj and not supplied:
             raise ValueError("Prepared source snapshot is missing from the publication database")
         conn.execute("INSERT INTO market_snapshots(id,manifest,symbols,dates,fields) VALUES(%s,%s,%s,%s,%s)",
             (identity, Jsonb(manifest), Jsonb(parent["symbols"]), Jsonb(parent["dates"]), Jsonb(list(FIELDS))))
         state = None
         # An input-only extension inherits the immutable market columns.
-        requested = (tuple(BASE_DTYPES) if reuse_rq else
+        requested = (tuple(BASE_DTYPES) if reuse_return_adj else
                      tuple(field for field in FIELDS if field != "return") + BOOLEAN_FIELDS)
         requested += tuple(inherited)
         for block in parent["blocks"]:
             start, rows = block["start_index"], block["row_count"]
             values = dict(source.read_fields(parent, block, requested))
-            if not reuse_rq:
+            if not reuse_return_adj:
                 values["return"] = daily_returns(*(values[field] for field in
                     ("close", "prev_close", "volume", "total_turnover", "member")))
                 dates = np.array([int(day.replace("-", "")) for day in

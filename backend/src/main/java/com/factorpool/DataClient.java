@@ -3,6 +3,7 @@ package com.factorpool;
 import com.factorpool.data.*;
 import com.fasterxml.jackson.databind.*;
 import com.fasterxml.jackson.databind.node.ObjectNode;
+import com.google.protobuf.ByteString;
 import io.grpc.*;
 import io.grpc.stub.MetadataUtils;
 import jakarta.annotation.PreDestroy;
@@ -24,7 +25,7 @@ public class DataClient {
     if (timeout<1 || timeout>120) throw new IllegalArgumentException("Invalid data service timeout");
     this.json=json;
     this.timeout=timeout;
-    this.channel=ManagedChannelBuilder.forTarget(address).usePlaintext().maxInboundMessageSize(16*1024*1024).build();
+    this.channel=ManagedChannelBuilder.forTarget(address).usePlaintext().maxInboundMessageSize(32*1024*1024).build();
     var headers=new Metadata();
     headers.put(Metadata.Key.of("x-factorpool-internal-token",Metadata.ASCII_STRING_MARSHALLER),token);
     this.stub=DataServiceGrpc.newBlockingStub(channel).withInterceptors(MetadataUtils.newAttachHeadersInterceptor(headers));
@@ -32,6 +33,10 @@ public class DataClient {
   JsonNode decode(JsonReply reply) {
     try {return json.readTree(reply.getJson().toByteArray());}
     catch(Exception error) {throw new IllegalStateException("Invalid data-service response",error);}
+  }
+  ByteString encode(JsonNode body) {
+    try {return ByteString.copyFrom(json.writeValueAsBytes(body==null?json.createObjectNode():body));}
+    catch(Exception error) {throw new IllegalArgumentException("Invalid JSON request",error);}
   }
   ObjectNode snapshot(String id) {
     try {
@@ -62,6 +67,29 @@ public class DataClient {
         throw new IllegalStateException("Invalid or stale result publication");
       throw unavailable(error);
     }
+  }
+  JsonNode fqdbCatalog() {
+    try {return decode(stub.withDeadlineAfter(timeout,TimeUnit.SECONDS).fqdbCatalog(Empty.getDefaultInstance()));}
+    catch(StatusRuntimeException error) {throw translateFqdbError(error);}
+  }
+  JsonNode fqdbPreview(JsonNode body) {
+    try {return decode(stub.withDeadlineAfter(timeout,TimeUnit.SECONDS).fqdbPreview(JsonRequest.newBuilder().setJson(encode(body)).build()));}
+    catch(StatusRuntimeException error) {throw translateFqdbError(error);}
+  }
+  JsonNode fqdbCompute(JsonNode body) {
+    try {return decode(stub.withDeadlineAfter(Math.max(timeout,60),TimeUnit.SECONDS).fqdbCompute(JsonRequest.newBuilder().setJson(encode(body)).build()));}
+    catch(StatusRuntimeException error) {throw translateFqdbError(error);}
+  }
+  BinaryReply fqdbExport(JsonNode body) {
+    try {return stub.withDeadlineAfter(Math.max(timeout,60),TimeUnit.SECONDS).fqdbExport(JsonRequest.newBuilder().setJson(encode(body)).build());}
+    catch(StatusRuntimeException error) {throw translateFqdbError(error);}
+  }
+  RuntimeException translateFqdbError(StatusRuntimeException error) {
+    if(error.getStatus().getCode()==Status.Code.INVALID_ARGUMENT || error.getStatus().getCode()==Status.Code.FAILED_PRECONDITION) {
+      String detail=error.getStatus().getDescription();
+      throw new IllegalArgumentException(detail!=null && !detail.isBlank()?detail:"Invalid FQDB compute request");
+    }
+    return unavailable(error);
   }
   RuntimeException unavailable(StatusRuntimeException error) {
     return new org.springframework.web.server.ResponseStatusException(org.springframework.http.HttpStatus.SERVICE_UNAVAILABLE,"Data service unavailable",error);

@@ -10,9 +10,15 @@ service DataService {
   rpc VerifyPublication(ReceiptRequest) returns (ReceiptReply);
   rpc Values(ValuesRequest) returns (JsonReply);
   rpc Health(Empty) returns (JsonReply);
+  rpc FqdbCatalog(Empty) returns (JsonReply);
+  rpc FqdbPreview(JsonRequest) returns (JsonReply);
+  rpc FqdbCompute(JsonRequest) returns (JsonReply);
+  rpc FqdbExport(JsonRequest) returns (BinaryReply);
 }
 message Empty {}
+message JsonRequest { bytes json = 1; }
 message JsonReply { bytes json = 1; }
+message BinaryReply { bytes payload = 1; string content_type = 2; string filename = 3; }
 message SnapshotRequest { string snapshot_id = 1; }
 message TileRequest { int64 start_index = 1; string field = 2; int64 symbol_start = 3; }
 message MarketRequest { string snapshot_id = 1; repeated TileRequest tiles = 2; bytes cache_layout = 3; }

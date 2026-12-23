@@ -69,6 +69,26 @@ class DataServiceStub(object):
                 request_serializer=data__pb2.Empty.SerializeToString,
                 response_deserializer=data__pb2.JsonReply.FromString,
                 _registered_method=True)
+        self.FqdbCatalog = channel.unary_unary(
+                '/factorpool.data.v1.DataService/FqdbCatalog',
+                request_serializer=data__pb2.Empty.SerializeToString,
+                response_deserializer=data__pb2.JsonReply.FromString,
+                _registered_method=True)
+        self.FqdbPreview = channel.unary_unary(
+                '/factorpool.data.v1.DataService/FqdbPreview',
+                request_serializer=data__pb2.JsonRequest.SerializeToString,
+                response_deserializer=data__pb2.JsonReply.FromString,
+                _registered_method=True)
+        self.FqdbCompute = channel.unary_unary(
+                '/factorpool.data.v1.DataService/FqdbCompute',
+                request_serializer=data__pb2.JsonRequest.SerializeToString,
+                response_deserializer=data__pb2.JsonReply.FromString,
+                _registered_method=True)
+        self.FqdbExport = channel.unary_unary(
+                '/factorpool.data.v1.DataService/FqdbExport',
+                request_serializer=data__pb2.JsonRequest.SerializeToString,
+                response_deserializer=data__pb2.BinaryReply.FromString,
+                _registered_method=True)
 
 
 class DataServiceServicer(object):
@@ -116,6 +136,30 @@ class DataServiceServicer(object):
         context.set_details('Method not implemented!')
         raise NotImplementedError('Method not implemented!')
 
+    def FqdbCatalog(self, request, context):
+        """Missing associated documentation comment in .proto file."""
+        context.set_code(grpc.StatusCode.UNIMPLEMENTED)
+        context.set_details('Method not implemented!')
+        raise NotImplementedError('Method not implemented!')
+
+    def FqdbPreview(self, request, context):
+        """Missing associated documentation comment in .proto file."""
+        context.set_code(grpc.StatusCode.UNIMPLEMENTED)
+        context.set_details('Method not implemented!')
+        raise NotImplementedError('Method not implemented!')
+
+    def FqdbCompute(self, request, context):
+        """Missing associated documentation comment in .proto file."""
+        context.set_code(grpc.StatusCode.UNIMPLEMENTED)
+        context.set_details('Method not implemented!')
+        raise NotImplementedError('Method not implemented!')
+
+    def FqdbExport(self, request, context):
+        """Missing associated documentation comment in .proto file."""
+        context.set_code(grpc.StatusCode.UNIMPLEMENTED)
+        context.set_details('Method not implemented!')
+        raise NotImplementedError('Method not implemented!')
+
 
 def add_DataServiceServicer_to_server(servicer, server):
     rpc_method_handlers = {
@@ -153,6 +197,26 @@ def add_DataServiceServicer_to_server(servicer, server):
                     servicer.Health,
                     request_deserializer=data__pb2.Empty.FromString,
                     response_serializer=data__pb2.JsonReply.SerializeToString,
+            ),
+            'FqdbCatalog': grpc.unary_unary_rpc_method_handler(
+                    servicer.FqdbCatalog,
+                    request_deserializer=data__pb2.Empty.FromString,
+                    response_serializer=data__pb2.JsonReply.SerializeToString,
+            ),
+            'FqdbPreview': grpc.unary_unary_rpc_method_handler(
+                    servicer.FqdbPreview,
+                    request_deserializer=data__pb2.JsonRequest.FromString,
+                    response_serializer=data__pb2.JsonReply.SerializeToString,
+            ),
+            'FqdbCompute': grpc.unary_unary_rpc_method_handler(
+                    servicer.FqdbCompute,
+                    request_deserializer=data__pb2.JsonRequest.FromString,
+                    response_serializer=data__pb2.JsonReply.SerializeToString,
+            ),
+            'FqdbExport': grpc.unary_unary_rpc_method_handler(
+                    servicer.FqdbExport,
+                    request_deserializer=data__pb2.JsonRequest.FromString,
+                    response_serializer=data__pb2.BinaryReply.SerializeToString,
             ),
     }
     generic_handler = grpc.method_handlers_generic_handler(
@@ -344,6 +408,114 @@ class DataService(object):
             '/factorpool.data.v1.DataService/Health',
             data__pb2.Empty.SerializeToString,
             data__pb2.JsonReply.FromString,
+            options,
+            channel_credentials,
+            insecure,
+            call_credentials,
+            compression,
+            wait_for_ready,
+            timeout,
+            metadata,
+            _registered_method=True)
+
+    @staticmethod
+    def FqdbCatalog(request,
+            target,
+            options=(),
+            channel_credentials=None,
+            call_credentials=None,
+            insecure=False,
+            compression=None,
+            wait_for_ready=None,
+            timeout=None,
+            metadata=None):
+        return grpc.experimental.unary_unary(
+            request,
+            target,
+            '/factorpool.data.v1.DataService/FqdbCatalog',
+            data__pb2.Empty.SerializeToString,
+            data__pb2.JsonReply.FromString,
+            options,
+            channel_credentials,
+            insecure,
+            call_credentials,
+            compression,
+            wait_for_ready,
+            timeout,
+            metadata,
+            _registered_method=True)
+
+    @staticmethod
+    def FqdbPreview(request,
+            target,
+            options=(),
+            channel_credentials=None,
+            call_credentials=None,
+            insecure=False,
+            compression=None,
+            wait_for_ready=None,
+            timeout=None,
+            metadata=None):
+        return grpc.experimental.unary_unary(
+            request,
+            target,
+            '/factorpool.data.v1.DataService/FqdbPreview',
+            data__pb2.JsonRequest.SerializeToString,
+            data__pb2.JsonReply.FromString,
+            options,
+            channel_credentials,
+            insecure,
+            call_credentials,
+            compression,
+            wait_for_ready,
+            timeout,
+            metadata,
+            _registered_method=True)
+
+    @staticmethod
+    def FqdbCompute(request,
+            target,
+            options=(),
+            channel_credentials=None,
+            call_credentials=None,
+            insecure=False,
+            compression=None,
+            wait_for_ready=None,
+            timeout=None,
+            metadata=None):
+        return grpc.experimental.unary_unary(
+            request,
+            target,
+            '/factorpool.data.v1.DataService/FqdbCompute',
+            data__pb2.JsonRequest.SerializeToString,
+            data__pb2.JsonReply.FromString,
+            options,
+            channel_credentials,
+            insecure,
+            call_credentials,
+            compression,
+            wait_for_ready,
+            timeout,
+            metadata,
+            _registered_method=True)
+
+    @staticmethod
+    def FqdbExport(request,
+            target,
+            options=(),
+            channel_credentials=None,
+            call_credentials=None,
+            insecure=False,
+            compression=None,
+            wait_for_ready=None,
+            timeout=None,
+            metadata=None):
+        return grpc.experimental.unary_unary(
+            request,
+            target,
+            '/factorpool.data.v1.DataService/FqdbExport',
+            data__pb2.JsonRequest.SerializeToString,
+            data__pb2.BinaryReply.FromString,
             options,
             channel_credentials,
             insecure,

@@ -17,7 +17,9 @@ from ..postgres import transaction
 from ..postgres.market import PostgresMarketSource, MarketSnapshotNotFound
 from ..postgres.values import ValueStore
 from ..prepared_matrices import PreparedMatrices
+from ..fqdb_handler import FqdbServiceHandler
 from ..redis_cache import Cache
+from factorpool.data.errors import FactorPoolComputeError
 
 
 def endpoint(method):
@@ -27,6 +29,8 @@ def endpoint(method):
             return method(self, request, context)
         except MarketSnapshotNotFound as exc:
             context.abort(grpc.StatusCode.NOT_FOUND, str(exc))
+        except FactorPoolComputeError as exc:
+            context.abort(grpc.StatusCode.INVALID_ARGUMENT, json.dumps(exc.to_dict(), ensure_ascii=False))
         except (ValueError, TypeError, KeyError) as exc:
             context.abort(grpc.StatusCode.FAILED_PRECONDITION, str(exc))
         except Exception:
@@ -35,11 +39,12 @@ def endpoint(method):
 
 
 class DataService(data_pb2_grpc.DataServiceServicer):
-    def __init__(self, *, source=None, cache=None, values=None, prepared=None):
+    def __init__(self, *, source=None, cache=None, values=None, prepared=None, fqdb=None):
         self.source = source or PostgresMarketSource(verify_reads=False)
         self.cache = cache or Cache()
         self.values = values or ValueStore()
         self.prepared = prepared or PreparedMatrices(verify_reads=False)
+        self.fqdb = fqdb or FqdbServiceHandler()
         self.token = os.environ.get("FACTORPOOL_INTERNAL_TOKEN", "")
         self.max_chunk = int(os.environ.get("FACTORPOOL_CACHE_CHUNK_MAX_BYTES", "4194304"))
         self.max_batch = int(os.environ.get("FACTORPOOL_CACHE_BATCH_MAX_BYTES", "33554432"))
@@ -199,6 +204,8 @@ class DataService(data_pb2_grpc.DataServiceServicer):
                 payloads = self._fill(snapshot, blocks[start], requested)
                 for key, _, _ in requested:
                     yield pb.BinaryBlock(key=key, payload=payloads[key])
+        except FactorPoolComputeError as exc:
+            context.abort(grpc.StatusCode.INVALID_ARGUMENT, json.dumps(exc.to_dict(), ensure_ascii=False))
         except (ValueError, TypeError, KeyError) as exc:
             context.abort(grpc.StatusCode.FAILED_PRECONDITION, str(exc))
         except Exception:
@@ -256,3 +263,23 @@ class DataService(data_pb2_grpc.DataServiceServicer):
         return pb.JsonReply(json=json_bytes(dict(status="UP", postgres="UP", redis="UP" if redis_ok else "DOWN" if self.cache.enabled else "DISABLED",
             degraded=self.cache.enabled and not redis_ok, stats=dict(self.stats), postgres_stats=dict(self.source.stats),
             prepared_stats=dict(self.prepared.stats), redis_errors=self.cache.errors)))
+
+    @endpoint
+    def FqdbCatalog(self, request, context):
+        return pb.JsonReply(json=json_bytes(self.fqdb.get_catalog()))
+
+    @endpoint
+    def FqdbPreview(self, request, context):
+        payload = self.fqdb.parse_json_bytes(request.json)
+        return pb.JsonReply(json=json_bytes(self.fqdb.preview(payload)))
+
+    @endpoint
+    def FqdbCompute(self, request, context):
+        payload = self.fqdb.parse_json_bytes(request.json)
+        return pb.JsonReply(json=json_bytes(self.fqdb.compute(payload)))
+
+    @endpoint
+    def FqdbExport(self, request, context):
+        payload = self.fqdb.parse_json_bytes(request.json)
+        raw, content_type, filename = self.fqdb.export(payload)
+        return pb.BinaryReply(payload=raw, content_type=content_type, filename=filename)

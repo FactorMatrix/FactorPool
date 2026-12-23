@@ -77,8 +77,11 @@ services:
       FACTORPOOL_REDIS_TIMEOUT_SECONDS: ${FACTORPOOL_REDIS_TIMEOUT_SECONDS:-0.5}
       FACTORPOOL_REDIS_POOL_SIZE: ${FACTORPOOL_REDIS_POOL_SIZE:-16}
       FACTORPOOL_MATRIX_DIR: /data/matrices
+      FQDB_CATALOG_ROOT: ${FQDB_CATALOG_ROOT:-/data/fqdb/catalog}
+      FQDB_DATA_ROOT: ${FQDB_DATA_ROOT:-/data/fqdb/data}
     volumes:
       - ${FACTORPOOL_STATE_DIR:?}/matrices:/data/matrices
+      - ${FACTORPOOL_FQDB_ROOT:-/home/quant/colorful-data/FreeQuantDB}:/data/fqdb:ro
     mem_limit: 2g
     cpus: 2
     stop_grace_period: 30s
@@ -134,12 +137,12 @@ services:
   market-import:
     profiles: [tools]
     image: factorpool/data-service:${FACTORPOOL_RELEASE:?}
-    entrypoint: [python3, -m, services.data_service.importers.bundle]
-    command: [--root, /data/bundle]
+    entrypoint: [python3, -m, services.data_service.importers.fqdb]
+    command: [--catalog-root, /data/fqdb/catalog, --data-root, /data/fqdb/data]
     environment:
       FACTORPOOL_DB_PASSWORD: ${FACTORPOOL_DB_PASSWORD}
     volumes:
-      - ${FACTORPOOL_BUNDLE_ROOT:-/home/quant/colorful-data/quant_data/bundle}:/data/bundle:ro
+      - ${FACTORPOOL_FQDB_ROOT:-/home/quant/colorful-data/FreeQuantDB}:/data/fqdb:ro
     depends_on:
       db:
         condition: service_healthy

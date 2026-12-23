@@ -130,6 +130,28 @@ public class Api {
                           "available", true, "frequency", List.of("1d"),
                           "adjustment", List.of("raw"), "synthetic", true));
   }
+  @GetMapping("/fqdb/catalog")
+  Object fqdbCatalog() {
+    return store.data.fqdbCatalog();
+  }
+  @PostMapping("/fqdb/preview")
+  Object fqdbPreview(@RequestBody JsonNode body) {
+    return store.data.fqdbPreview(body);
+  }
+  @PostMapping("/fqdb/compute")
+  Object fqdbCompute(@RequestBody JsonNode body) {
+    return store.data.fqdbCompute(body);
+  }
+  @PostMapping("/fqdb/export")
+  ResponseEntity<byte[]> fqdbExport(@RequestBody JsonNode body) {
+    var reply = store.data.fqdbExport(body);
+    String filename = reply.getFilename().isBlank() ? "factorpool_export.csv" : reply.getFilename();
+    String contentType = reply.getContentType().isBlank() ? MediaType.APPLICATION_OCTET_STREAM_VALUE : reply.getContentType();
+    return ResponseEntity.ok()
+        .header(HttpHeaders.CONTENT_DISPOSITION, "attachment; filename=\"" + filename + "\"")
+        .contentType(MediaType.parseMediaType(contentType))
+        .body(reply.getPayload().toByteArray());
+  }
   @ExceptionHandler({IllegalArgumentException.class,
                      java.time.DateTimeException.class})
   ResponseEntity<?> bad(Exception e) {

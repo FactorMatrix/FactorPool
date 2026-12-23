@@ -87,7 +87,7 @@ class PostgresMarketSource:
         return validate_snapshot(result, snapshot_id) if self.verify_reads else result
 
     def _staging_block(self, snapshot, block):
-        """Raw bundle staging is consumed only by explicit field preparation."""
+        """Raw market staging is consumed only by explicit field preparation."""
         if snapshot["manifest"].get("storage_format") == STORAGE_FORMAT:
             raise ValueError("Field snapshots must be read through typed columns")
         with transaction(self.connection, readonly=True) as conn:

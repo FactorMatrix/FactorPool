@@ -5,8 +5,19 @@ build-backend = "setuptools.build_meta"
 name = "factorpool"
 version = "0.1.0"
 requires-python = ">=3.11"
-dependencies = ["grpcio==1.76.0", "protobuf==6.33.0", "redis==7.0.1", "lz4==4.4.5"]
+dependencies = [
+  "grpcio==1.76.0",
+  "protobuf==6.33.0",
+  "redis==7.0.1",
+  "lz4==4.4.5",
+  "numpy>=1.26",
+  "pandas>=2.2",
+  "pyarrow>=15.0",
+  "openpyxl>=3.1",
+]
 description = "Factor research using the pinned FactorTrader Indicator compiler and native Core"
+[project.optional-dependencies]
+fqdb = ["fqdb"]
 [project.scripts]
 factorpool = "factorpool.runner:main"
 [tool.setuptools.packages.find]
