@@ -4,7 +4,8 @@ from copy import deepcopy
 import json
 import re
 import sys
-from .config import merge_config, normalize_config
+
+from .config import effective_config, merge_config_with_sources, normalize_config
 
 
 class ScriptError(ValueError):
@@ -22,10 +23,20 @@ def _main_guard(node):
     if len(test.ops) != 1 or not isinstance(test.ops[0], ast.Eq) or len(test.comparators) != 1:
         return False
     left, right = test.left, test.comparators[0]
-    return ((isinstance(left, ast.Name) and left.id == "__name__"
-             and isinstance(right, ast.Constant) and right.value == "__main__")
-            or (isinstance(right, ast.Name) and right.id == "__name__"
-                and isinstance(left, ast.Constant) and left.value == "__main__"))
+    return (
+        (
+            isinstance(left, ast.Name)
+            and left.id == "__name__"
+            and isinstance(right, ast.Constant)
+            and right.value == "__main__"
+        )
+        or (
+            isinstance(right, ast.Name)
+            and right.id == "__name__"
+            and isinstance(left, ast.Constant)
+            and left.value == "__main__"
+        )
+    )
 
 
 def _calls(statements):
@@ -55,14 +66,18 @@ def parse_source(source, workspace_config=None):
         module = ast.parse(source)
     except (SyntaxError, ValueError) as error:
         raise ScriptError(f"line {getattr(error, 'lineno', 1) or 1}: invalid Python syntax") from None
+
     definitions = []
     for node in module.body:
-        if isinstance(node, ast.Assign) and any(isinstance(target, ast.Name) and target.id == "config" for target in node.targets):
+        if isinstance(node, ast.Assign) and any(
+            isinstance(target, ast.Name) and target.id == "config" for target in node.targets
+        ):
             definitions.append(node)
         elif isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name) and node.target.id == "config":
             definitions.append(node)
     if len(definitions) > 1:
         _fail(definitions[-1], "Define at most one literal config dictionary")
+
     definition = definitions[0] if definitions else None
     config = {}
     if definition is not None:
@@ -81,6 +96,7 @@ def parse_source(source, workspace_config=None):
                     if key.value in seen:
                         _fail(key, "Duplicate configuration option")
                     seen.add(key.value)
+
     candidates = []
     guards = [node for node in module.body if _main_guard(node)]
     for node in module.body:
@@ -89,23 +105,37 @@ def parse_source(source, workspace_config=None):
                 candidates.append(call)
     if len(candidates) != 1:
         _fail(candidates[-1] if candidates else module, "Use one guarded IndicatorClass.run(config) entry")
+
     entry = candidates[0]
     guarded = any(entry in tuple(_calls(guard.body)) for guard in guards)
-    valid_args = (len(entry.args) == 1 and isinstance(entry.args[0], ast.Name)
-                  and entry.args[0].id == "config") if definition is not None else not entry.args
+    valid_args = (
+        len(entry.args) == 1 and isinstance(entry.args[0], ast.Name) and entry.args[0].id == "config"
+        if definition is not None
+        else not entry.args
+    )
     if not guarded or not isinstance(entry.func.value, ast.Name) or not valid_args or entry.keywords:
         _fail(entry, "Use guarded IndicatorClass.run(config), or IndicatorClass.run() without a config definition")
+
     name = entry.func.value.id
     classes = {node.name: node for node in module.body if isinstance(node, ast.ClassDef)}
     if name not in classes or not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", name):
         _fail(entry, "Entry Indicator class must be defined in this script")
+
     aliases, modules = set(), set()
     for node in module.body:
         if isinstance(node, ast.ImportFrom) and node.module == "factorpool":
-            aliases.update(alias.asname or alias.name for alias in node.names
-                           if alias.name == "PythonIndicator")
+            aliases.update(
+                alias.asname or alias.name
+                for alias in node.names
+                if alias.name == "PythonIndicator"
+            )
         elif isinstance(node, ast.Import):
-            modules.update(alias.asname or "factorpool" for alias in node.names if alias.name == "factorpool")
+            modules.update(
+                alias.asname or "factorpool"
+                for alias in node.names
+                if alias.name == "factorpool"
+            )
+
     def indicator_class(cls_name, seen):
         if cls_name in seen:
             return False
@@ -114,52 +144,76 @@ def parse_source(source, workspace_config=None):
             if isinstance(base, ast.Name):
                 if base.id in aliases or (base.id in classes and indicator_class(base.id, seen)):
                     return True
-            elif (isinstance(base, ast.Attribute) and isinstance(base.value, ast.Name)
-                  and base.value.id in modules and base.attr == "PythonIndicator"):
+            elif (
+                isinstance(base, ast.Attribute)
+                and isinstance(base.value, ast.Name)
+                and base.value.id in modules
+                and base.attr == "PythonIndicator"
+            ):
                 return True
         return False
+
     if not indicator_class(name, set()):
         _fail(classes[name], "Use the shared Indicator research facade from factorpool")
-    if any(isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.name == "run"
-           for node in classes[name].body):
+    if any(
+        isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.name == "run"
+        for node in classes[name].body
+    ):
         _fail(classes[name], "Do not override the research run entry")
-    allowed_config_nodes = ({id(node) for node in ast.walk(definition)} | {id(entry.args[0])}
-                            if definition is not None else set())
+
+    allowed_config_nodes = (
+        {id(node) for node in ast.walk(definition)} | {id(entry.args[0])}
+        if definition is not None
+        else set()
+    )
     for node in ast.walk(module):
         if isinstance(node, ast.Name) and node.id == "config" and id(node) not in allowed_config_nodes:
             _fail(node, "Keep config literal; edit the dictionary instead of mutating or aliasing it")
+
     workspace = {} if workspace_config is None else workspace_config
     try:
-        result = normalize_config(merge_config(workspace, config))
+        merged, config_sources, overridden_fields = merge_config_with_sources(workspace, config)
+        result = normalize_config(merged)
     except ValueError as error:
         _fail(definition, str(error))
+
     result["source_config"] = deepcopy(config)
-    parsed = dict(factor_class=name, workspace_config=deepcopy(workspace), **result)
-    from .config import effective_config
+    parsed = dict(
+        factor_class=name,
+        workspace_config=deepcopy(workspace),
+        config_sources=config_sources,
+        overridden_fields=overridden_fields,
+        **result,
+    )
     parsed["effective_config"] = effective_config(parsed)
     return parsed
 
 
 def bind_request(request):
-    """Recheck source authority in the worker; only a newly pinned ID may differ."""
-    allowed = {"id", "name", "source_code", "workspace_config", "factor_class", "factor_params",
-               "data", "analysis", "source_config", "brain_settings", "simulation_type", "effective_config"}
+    """Recheck source authority in the worker; only a newly pinned snapshot_id may differ."""
+    allowed = {
+        "id", "name", "source_code", "workspace_config", "factor_class", "factor_params",
+        "settings", "data", "user_data", "analysis", "source_config",
+        "effective_config", "config_sources", "overridden_fields",
+    }
     unknown = set(request) - allowed
     if unknown:
         raise ScriptError(f"line 1: unsupported research request field: {sorted(unknown)[0]}")
+
     parsed = parse_source(request["source_code"], request.get("workspace_config"))
-    for key in ("factor_class", "factor_params", "analysis", "source_config", "brain_settings"):
+    for key in ("factor_class", "factor_params", "settings", "analysis", "source_config"):
         if key in request and request[key] != parsed[key]:
             raise ScriptError(f"line 1: {key} conflicts with source config")
+
     supplied_data = request.get("data", parsed["data"])
     expected_data = deepcopy(parsed["data"])
-    if "snapshot_id" not in expected_data and "snapshot_id" in supplied_data:
+    if "snapshot_id" not in expected_data and isinstance(supplied_data, dict) and "snapshot_id" in supplied_data:
         expected_data["snapshot_id"] = supplied_data["snapshot_id"]
     if supplied_data != expected_data:
         raise ScriptError("line 1: data conflicts with source config")
+
     result = dict(request, **parsed)
     result["data"] = expected_data
-    from .config import effective_config
     effective = effective_config(result)
     if "effective_config" in request and request["effective_config"] != effective:
         raise ScriptError("line 1: effective_config conflicts with source config")

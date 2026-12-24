@@ -17,7 +17,8 @@ public class Store {
   final ScriptResolver scripts;
   final DataClient data;
   @org.springframework.beans.factory.annotation.Value("${factorpool.max-queued:1000}")
-  int maxQueued=1000;
+  int maxQueued = 1000;
+
   Store(JdbcTemplate db, ObjectMapper json,
         PlatformTransactionManager manager, ScriptResolver scripts, DataClient data) {
     this.db = db;
@@ -26,6 +27,7 @@ public class Store {
     this.scripts = scripts;
     this.data = data;
   }
+
   JsonNode parse(String source) {
     try {
       return json.readTree(source);
@@ -33,11 +35,13 @@ public class Store {
       throw new IllegalArgumentException("Invalid JSON", e);
     }
   }
+
   String result(UUID id, ReportSection section) {
     if (!task(id, false).get("status").equals("SUCCEEDED"))
       throw new IllegalStateException("Task has no complete result");
     return db.queryForObject(section.sql(), String.class, id);
   }
+
   String hash(String source) {
     try {
       return HexFormat.of().formatHex(
@@ -47,6 +51,7 @@ public class Store {
       throw new IllegalStateException(e);
     }
   }
+
   ObjectNode factor(JsonNode request) {
     ObjectNode definition = validateDefinition(request);
     return tx.execute(status -> {
@@ -78,6 +83,7 @@ public class Store {
       return result;
     });
   }
+
   List<Map<String, Object>> factors() {
     return db.queryForList(
         "SELECT f.*,v.id AS version_id,v.version,v.source_hash,v.created_at "
@@ -85,6 +91,7 @@ public class Store {
         + "factor_versions WHERE factor_id=f.id ORDER BY version DESC LIMIT 1) "
         + "v ON true ORDER BY f.created_at DESC");
   }
+
   ObjectNode factor(UUID id) {
     var versions = db.queryForList(
         "SELECT id,version,snapshot::text,source_hash,created_at FROM "
@@ -98,45 +105,48 @@ public class Store {
     out.set("latest", parse((String)versions.get(0).get("snapshot")));
     return out;
   }
+
   UUID enqueue(JsonNode request, UUID batch) {
     ObjectNode normalized = validateDefinition(request);
     validate(normalized);
     return tx.execute(status -> insertTask(normalized, batch, null));
   }
+
   UUID insertTask(ObjectNode normalized, UUID batch, String defaultSnapshot) {
     db.execute("SELECT pg_advisory_xact_lock(194736281)");
-    Integer queued=db.queryForObject("SELECT count(*) FROM research_tasks WHERE status='QUEUED'",Integer.class);
-    if (queued!=null && queued>=maxQueued) throw new IllegalStateException("Research queue is full");
+    Integer queued = db.queryForObject("SELECT count(*) FROM research_tasks WHERE status='QUEUED'", Integer.class);
+    if (queued != null && queued >= maxQueued)
+      throw new IllegalStateException("Research queue is full");
     ObjectNode pinned = normalized.deepCopy();
     pinned.set("data", pinMarketData(normalized.path("data"), defaultSnapshot));
-    ((ObjectNode)pinned.path("data")).put("factor_price", "quote_adjusted");
-    ObjectNode effective = pinned.path("source_config").deepCopy();
-    effective.put("type", pinned.path("simulation_type").asText("REGULAR"));
-    var data = pinned.path("data");
-    ObjectNode base = json.createObjectNode();
-    base.set("start_date", data.path("factor_start").deepCopy());
-    base.set("end_date", data.path("factor_end").deepCopy());
-    base.set("frequency", data.path("frequency").deepCopy());
-    effective.set("base", base);
-    ObjectNode effectiveData = json.createObjectNode();
-    for (String key : List.of("provider", "universe", "adjustment", "factor_price", "snapshot_id"))
-      if (data.has(key))
-        effectiveData.set(key, data.get(key).deepCopy());
+
+    // Persist unified 3-group effective_config (settings / data / factor)
+    ObjectNode effective = json.createObjectNode();
+    effective.set("settings", pinned.path("settings").deepCopy());
+    ObjectNode effectiveData = pinned.has("user_data") && pinned.path("user_data").isObject()
+        ? (ObjectNode)pinned.path("user_data").deepCopy()
+        : json.createObjectNode();
+    if (!effectiveData.has("fields"))
+      effectiveData.set("fields", pinned.path("data").has("fields")
+          ? pinned.path("data").path("fields").deepCopy()
+          : json.createObjectNode());
+    if (pinned.path("data").has("snapshot_id"))
+      effectiveData.set("snapshot_id", pinned.path("data").get("snapshot_id").deepCopy());
     effective.set("data", effectiveData);
     effective.set("factor", pinned.path("factor_params").deepCopy());
-    effective.set("analysis", pinned.path("analysis").deepCopy());
-    if (pinned.has("brain_settings"))
-      effective.set("settings", pinned.path("brain_settings").deepCopy());
     pinned.set("effective_config", effective);
+
     UUID id = UUID.randomUUID();
     db.update("INSERT INTO research_tasks(id,batch_id,name,snapshot,status) "
                   + "VALUES (?,?,?,?::jsonb,'QUEUED')",
               id, batch, pinned.path("name").asText(), pinned.toString());
     return id;
   }
+
   ObjectNode pinMarketData(JsonNode data) {
     return pinMarketData(data, null);
   }
+
   ObjectNode pinMarketData(JsonNode data, String defaultSnapshot) {
     if (!data.isObject())
       throw new IllegalArgumentException("data is required");
@@ -204,18 +214,19 @@ public class Store {
       return Map.of("id", id, "tasks", tasks);
     });
   }
+
   ObjectNode marketSource() {
     ObjectNode source = json.createObjectNode();
     source.put("id", "market_matrix");
     source.put("name", "PostgreSQL 行情矩阵 · 只读快照");
     source.put("default", true);
     source.put("synthetic", false);
-    source.set("frequency", json.valueToTree(List.of("1d")));
+    source.set("frequency", json.valueToTree(List.of("1d", "1m", "5m", "15m", "30m", "60m")));
     source.set("adjustment", json.valueToTree(List.of("raw")));
     var row = data.snapshot("");
     source.put("available", row != null);
     if (row == null) {
-      source.put("message", "暂无行情矩阵快照，请先显式导入；任务不会自动导入或刷新行情");
+      source.put("message", "暂无行情矩阵快照，可直接通过通用数据目录 (FQDB/Parquet) 运行");
       return source;
     }
     var dates = row.path("dates");
@@ -226,7 +237,7 @@ public class Store {
     snapshot.put("symbol_count", symbols.size());
     if (!dates.isEmpty()) {
       snapshot.set("date_start", dates.get(0));
-      snapshot.set("date_end", dates.get(dates.size()-1));
+      snapshot.set("date_end", dates.get(dates.size() - 1));
     }
     snapshot.set("symbols", symbols);
     snapshot.set("fields", row.path("fields"));
@@ -235,6 +246,7 @@ public class Store {
     source.set("snapshot", snapshot);
     return source;
   }
+
   static void overlay(ObjectNode target, JsonNode supplied) {
     supplied.fields().forEachRemaining(field -> {
       String key = field.getKey();
@@ -245,6 +257,7 @@ public class Store {
         target.set(key, value.deepCopy());
     });
   }
+
   ObjectNode validateDefinition(JsonNode r) {
     if (!r.isObject() || r.path("name").asText().isBlank() ||
         r.path("source_code").asText().isBlank() ||
@@ -262,85 +275,36 @@ public class Store {
     validate(normalized);
     return normalized;
   }
+
   static void validate(JsonNode r) {
+    var s = r.path("settings");
     var d = r.path("data");
     var a = r.path("analysis");
-    if (!d.isObject() || !a.isObject())
-      throw new IllegalArgumentException("data and analysis are required");
-    var start = java.time.LocalDate.parse(d.path("factor_start").asText());
-    var end = java.time.LocalDate.parse(d.path("factor_end").asText());
+    if (!s.isObject() || !d.isObject() || !a.isObject())
+      throw new IllegalArgumentException("settings, data and analysis are required");
+    var start = java.time.LocalDate.parse(s.path("start_date").asText());
+    var end = java.time.LocalDate.parse(s.path("end_date").asText());
     if (end.isBefore(start))
       throw new IllegalArgumentException("End precedes start");
-    if (!Set.of("fixture", "market_matrix")
-             .contains(d.path("provider").asText()))
+    if (!Set.of("catalog", "fqdb", "parquet", "fixture", "market_matrix")
+             .contains(d.path("provider").asText("catalog")))
       throw new IllegalArgumentException("Unknown provider");
-    if (!d.path("frequency").asText("1d").equals("1d") ||
-        !d.path("adjustment").asText("raw").equals("raw"))
-      throw new IllegalArgumentException("Only daily/raw input is supported");
-    if (d.has("factor_price") && (!d.get("factor_price").isTextual() ||
-        !d.get("factor_price").asText().equals("quote_adjusted")))
-      throw new IllegalArgumentException("Only forward-adjusted factor prices (quote_adjusted) are supported");
-    if (!a.path("entry").asText("signal_close").equals("signal_close") ||
-        !a.path("exit").asText("next_close").equals("next_close"))
-      throw new IllegalArgumentException(
-          "Only signal_close / next_close is supported, using close / prev_close - 1");
-    for (var it = a.fieldNames(); it.hasNext();)
-      if (!Set.of("entry", "exit", "groups", "group_weight", "min_ic_pairs",
-                  "icir_ddof", "annualize_icir", "horizons", "annual_days",
-                  "decay_steps", "book_size", "pnl_unit", "trace_dates")
-               .contains(it.next()))
-        throw new IllegalArgumentException("Unknown analysis option");
-    if (a.has("book_size") && (!a.get("book_size").isNumber() ||
-        !Double.isFinite(a.get("book_size").asDouble()) || a.get("book_size").asDouble() <= 0 ||
-        a.get("book_size").asDouble() > 1e15))
-      throw new IllegalArgumentException("book_size must be finite and in (0, 1e15]");
-    if (a.has("pnl_unit") && (!a.get("pnl_unit").isTextual() ||
-        !a.get("pnl_unit").asText().matches("[A-Z][A-Z0-9_]{0,11}")))
-      throw new IllegalArgumentException("pnl_unit must be a 1..12 character uppercase unit label");
-    if (a.has("trace_dates")) {
-      var values = a.get("trace_dates");
-      if (!values.isArray() || values.size() > 5)
-        throw new IllegalArgumentException("trace_dates must contain at most five signal dates");
-      Set<String> unique = new HashSet<>();
-      for (JsonNode value : values) {
-        if (!value.isTextual())
-          throw new IllegalArgumentException("trace_dates must contain ISO signal dates");
-        var day = java.time.LocalDate.parse(value.asText());
-        if (day.isBefore(start) || day.isAfter(end) || !unique.add(day.toString()))
-          throw new IllegalArgumentException("trace_dates must be unique and within the research dates");
-      }
-    }
-    if (a.has("horizons")) {
-      if (!a.get("horizons").isArray() || a.get("horizons").isEmpty() ||
-          a.get("horizons").size() > 6)
-        throw new IllegalArgumentException(
-            "horizons must contain 1..6 periods");
-      Set<Integer> unique = new HashSet<>();
-      for (JsonNode h : a.get("horizons"))
-        if (!h.isIntegralNumber() || h.asLong() < 1 || h.asLong() > 252 ||
-            !unique.add(h.asInt()))
-          throw new IllegalArgumentException(
-              "horizons must be unique integers in 1..252");
-    }
-    if (a.has("annual_days") && (!a.get("annual_days").isIntegralNumber() ||
-                                 a.get("annual_days").asLong() < 1 ||
-                                 a.get("annual_days").asLong() > 366))
-      throw new IllegalArgumentException(
-          "annual_days must be an integer in 1..366");
-    if (a.has("decay_steps") && (!a.get("decay_steps").isIntegralNumber() ||
-                                 a.get("decay_steps").asLong() < 1 ||
-                                 a.get("decay_steps").asLong() > 10))
-      throw new IllegalArgumentException(
-          "decay_steps must be an integer in 1..10");
-    for (String key : List.of("groups", "min_ic_pairs", "icir_ddof"))
-      if (a.has(key) && (!a.get(key).isIntegralNumber() || !a.get(key).canConvertToInt()))
-        throw new IllegalArgumentException(key + " must be a signed 32-bit integer");
-    int groups = a.path("groups").asInt(3),
-        pairs = a.path("min_ic_pairs").asInt(3),
-        ddof = a.path("icir_ddof").asInt(1);
-    if (groups < 1 || groups > 100 || pairs < 2 || ddof < 0 || ddof > 1)
-      throw new IllegalArgumentException("Invalid analysis limits");
+    if (!Set.of("1d", "1m", "5m", "15m", "30m", "60m")
+             .contains(s.path("frequency").asText("1d")))
+      throw new IllegalArgumentException("Unsupported frequency");
+    int delay = s.path("delay").asInt(-1);
+    int decay = s.path("decay").asInt(-1);
+    if (delay < 0 || delay > 512)
+      throw new IllegalArgumentException("settings.delay must be in 0..512");
+    if (decay < 0 || decay > 512)
+      throw new IllegalArgumentException("settings.decay must be in 0..512");
+    double truncation = s.path("truncation").asDouble(-1);
+    if (!Double.isFinite(truncation) || truncation < 0 || truncation > 1)
+      throw new IllegalArgumentException("settings.truncation must be in 0..1");
+    if (!Set.of("MARKET", "NONE").contains(s.path("neutralization").asText("MARKET")))
+      throw new IllegalArgumentException("settings.neutralization must be MARKET or NONE");
   }
+
   Map<String, Object> task(UUID id, boolean snapshot) {
     String columns =
         "id,batch_id,name,status,error,created_at,started_at,finished_at" +
