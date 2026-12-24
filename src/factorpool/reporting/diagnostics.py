@@ -1,7 +1,10 @@
 """PDF-style factor diagnostics and an explicit BRAIN-style research preset."""
 from collections import defaultdict
 import math
-import _factorpool_native as native
+try:
+    from factorpool import _factorpool_native as native
+except ImportError:
+    import _factorpool_native as native
 from scipy.special import stdtr, ndtr
 
 

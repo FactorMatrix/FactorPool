@@ -1,4 +1,4 @@
-"""Research Alpha targets; all temporal calculations use the shared Indicator."""
+"""Research Alpha targets; all temporal calculations use the unified C++20 FactorComputeEngine."""
 from datetime import date, timedelta
 
 import numpy as np
@@ -22,41 +22,47 @@ SETTINGS_SCOPE = (
 
 
 def _decayed(factors, members, period):
-    from factorpool import PythonIndicator
-    from .adapter import IndicatorAdapter
+    """Apply C++20 native ts.decay_linear over valid in-member factor observations."""
+    from .data.factor_bridge import FactorPanel
+    from .entry import PythonIndicator
+    from .factor_engine import FactorComputeEngine
 
     class LinearDecay(PythonIndicator):
-        def __init__(self, period):
+        def __init__(self, period_val):
             super().__init__()
-            self.period = period
+            self.period = int(period_val)
+            self.warm_up_period = 1
 
         def update(self, input):
-            value = self.ts.decay_linear(input.value, self.period)
-            self.value = value
+            self.value = self.ts.decay_linear(input.value, self.period)
             return self.is_ready
 
-    factory = lambda: LinearDecay(period)
-    adapter = IndicatorAdapter(factory())
-    if adapter.mode != "native":
-        raise ValueError("Alpha decay requires the shared native ts.decay_linear operator")
-    # Axes and buffers are prepared once. The pinned shared Graph owns the
-    # observation clock and performs the complete chronological date loop.
-    width = len(str(max(0, factors.shape[1]-1)))
-    symbols = tuple(f"factor-{n:0{width}d}" for n in range(factors.shape[1]))
-    graph = adapter.binding.graph_create(adapter.indicator._ir.to_dict(), ())
-    if adapter.indicator._batch_ir is not None:
-        adapter.binding.graph_configure_batch(graph, adapter.indicator._batch_ir.to_dict(), (), False)
-    present = np.ascontiguousarray(members & np.isfinite(factors), dtype=bool)
-    axes = [np.flatnonzero(row).astype(np.intp, copy=False) for row in members]
+    n_t, n_s = factors.shape
+    if n_t == 0 or n_s == 0:
+        return np.full(factors.shape, np.nan, dtype=np.float64)
+    width = len(str(max(0, n_s - 1)))
+    symbols = [f"factor-{n:0{width}d}" for n in range(n_s)]
     epoch = date(2000, 1, 1)
-    times = [int((epoch+timedelta(days=t)).strftime("%Y%m%d")+"150000")
-             for t in range(factors.shape[0])]
-    state = adapter.binding.graph_evaluate_many(graph, symbols,
-        {"value": np.ascontiguousarray(factors, dtype=np.float64)}, present,
-        list(range(factors.shape[0])), axes, times, True)
-    if state is None:
-        raise ValueError("Alpha decay requires the shared chronological native matrix bridge")
-    return np.frombuffer(state['current'], dtype=np.float64).reshape(factors.shape)
+    dates = [(epoch + timedelta(days=t)).isoformat() for t in range(n_t)]
+    timestamps = np.array([np.datetime64(f"{d}T15:00:00", "ns") for d in dates])
+    masked = np.where(members & np.isfinite(factors), factors, np.nan).astype(np.float64, copy=False)
+    panel = FactorPanel(
+        timestamps=timestamps,
+        dates=dates,
+        symbols=symbols,
+        fields={"value": masked},
+        valid_mask=np.ascontiguousarray(members, dtype=bool),
+        signal_mask=np.ones(n_t, dtype=bool),
+        frequency="1d",
+        start_date=dates[0],
+        end_date=dates[-1],
+        snapshot_id="",
+        datasets_used=["simulation/alpha_decay"],
+        source_type="internal",
+    )
+    engine = FactorComputeEngine(LinearDecay(period))
+    res = engine.execute_panel(panel)
+    return np.ascontiguousarray(res.values, dtype=np.float64)
 
 
 def alpha_targets(full_factors, full_membership, settings, *, details=None, trace_indices=(),
@@ -84,7 +90,10 @@ def alpha_targets(full_factors, full_membership, settings, *, details=None, trac
         if selection.shape != factors.shape:
             raise ValueError("Alpha selection membership has different axes")
         membership = np.ascontiguousarray(members & selection)
-    import _factorpool_native
+    try:
+        from . import _factorpool_native
+    except ImportError:
+        import _factorpool_native
     requested = list(dict.fromkeys(int(index) for index in trace_indices)) if details is not None else []
     result = _factorpool_native.alpha_targets(
         np.ascontiguousarray(transformed), np.ascontiguousarray(membership),

@@ -1,5 +1,8 @@
 """Calendar validation windows; this partitions evaluation, never refits factors."""
-import _factorpool_native as native
+try:
+    from factorpool import _factorpool_native as native
+except ImportError:
+    import _factorpool_native as native
 from .diagnostics import portfolio_calendar
 from ..config import test_period_start as test_start
 

@@ -1,7 +1,10 @@
 """Amount labels and optional trace formatting around the existing matrix PnL."""
 import math
 from collections import defaultdict
-import _factorpool_native as native
+try:
+    from factorpool import _factorpool_native as native
+except ImportError:
+    import _factorpool_native as native
 from ..reporting_options import monetary_options
 from ..result_matrix import REASONS
 

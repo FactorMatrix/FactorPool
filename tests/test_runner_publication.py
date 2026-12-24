@@ -8,17 +8,43 @@ from unittest.mock import patch
 
 from factorpool import runner
 from factorpool.result_matrix import iter_result_chunks
-from script_fixtures import example_source
+
+
+LOW_VOLUME_SOURCE = '''
+from factorpool import PythonIndicator
+
+config = {
+    "data": {"provider": "fixture"},
+    "settings": {"frequency": "1d", "universe": "fixture"},
+    "factor": {"period": 3},
+}
+
+class LowVolume(PythonIndicator):
+    def __init__(self, period=3):
+        super().__init__()
+        self.period = int(period)
+        self.warm_up_period = self.period
+
+    def update(self, input):
+        self.value = self.cs.rank_unit(self.ts.mean(input.volume, self.period))
+        return self.is_ready
+
+if __name__ == '__main__':
+    LowVolume.run(config)
+'''
 
 
 class RunnerPublicationTests(unittest.TestCase):
     def request(self):
         return dict(
             name='early-artifact',
-            source_code=example_source('low_volume'),
-            workspace_config=dict(base=dict(start_date='2024-01-04', end_date='2024-01-18'),
-                factor={'period': 3}, data=dict(provider='fixture', universe='fixture'),
-                analysis=dict(groups=3, horizons=[5, 20], decay_steps=3)))
+            source_code=LOW_VOLUME_SOURCE,
+            workspace_config=dict(
+                settings=dict(frequency='1d', start_date='2024-01-04', end_date='2024-01-18', universe='fixture'),
+                data=dict(provider='fixture'),
+                factor={'period': 3},
+            ),
+        )
 
     def prepare(self, directory):
         (directory/'request.json').write_text(json.dumps(self.request()))
@@ -47,15 +73,16 @@ class RunnerPublicationTests(unittest.TestCase):
                 marker = self.check_artifact(directory)
                 self.assertFalse((directory/'result.json').exists())
                 self.assertEqual(len(kwargs['primary']['daily']), 11)
-                self.assertEqual(marker['value_count'], 9)
+                self.assertEqual(marker['value_count'], 33)
                 return diagnostics(*args, **kwargs)
 
             with patch.object(runner, 'build_diagnostics', side_effect=inspect):
                 runner.run(directory)
             report = json.loads((directory/'result.json').read_text())
             self.assertNotIn('daily', report)
-            self.assertEqual(len(report['diagnostics']['horizons']['5']['dates']), 3)
-            self.assertEqual(report['metadata']['value_count'], 9)
+            self.assertEqual(len(report['diagnostics']['horizons']['1']['dates']), 11)
+            self.assertEqual(report['metadata']['value_count'], 33)
+            self.assertEqual(report['metadata']['execution_mode'], 'unified_cpp20')
             self.assertEqual(report['metadata']['value_artifact']['sha256'],
                              self.check_artifact(directory)['sha256'])
 

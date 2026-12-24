@@ -1,4 +1,4 @@
-"""One task per process; native Indicator and native research statistics."""
+"""One task per process; unified C++20 FactorComputeEngine and native research statistics."""
 import argparse
 from copy import deepcopy
 import hashlib
@@ -6,13 +6,21 @@ import importlib.util
 import json
 import os
 from pathlib import Path
-import signal
 import sys
 import time
 import numpy as np
-from .adapter import IndicatorAdapter
+
+from .data.factor_bridge import FactorPanel
 from .datasource import fixture
+from .factor_engine import FactorComputeEngine
 from .reporting.diagnostics import build as build_diagnostics, options as report_options
+
+
+PRICE_FIELDS = frozenset(("open", "high", "low", "close", "value", "prev_close"))
+
+
+def signal_indices(count, horizons):
+    return {t for h in horizons for t in range(0, count, h)}
 
 
 def log(stage, **values):
@@ -54,7 +62,13 @@ def validate(request):
 
 def returns_matrix(frames, symbols):
     """Build daily returns from each bar's own close and previous close."""
-    import _factorpool_native as native
+    try:
+        from . import _factorpool_native as native
+    except ImportError:
+        try:
+            from . import _factorpool_native as native
+        except ImportError:
+            import _factorpool_native as native
     closes = np.asarray([[frame["rows"].get(symbol, {}).get("close") for symbol in symbols]
                          for frame in frames], dtype=np.float64)
     previous = np.asarray([[frame["rows"].get(symbol, {}).get("prev_close") for symbol in symbols]
@@ -89,67 +103,131 @@ def return_contract(payload):
     return policy, description, price
 
 
-def factor_publications(evaluator, symbols, membership, first_signal, rebalance, use_daily_history):
-    """Evaluate factor values and status on the research axes."""
-    count, width = membership.shape
-    history_start = 0 if use_daily_history else first_signal
-    dense_signals = len(rebalance) == count - first_signal
-    indices = (list(range(history_start, count)) if use_daily_history or dense_signals
-               else [first_signal + index for index in sorted(rebalance)])
-    batch = evaluator.evaluate_many(indices)
-    if (batch is not None and dense_signals and batch['symbols'] == tuple(symbols)
-            and not np.any((batch['reason'] != 6) & ~membership[history_start:])):
-        # Native publications already mark securities outside the calculation
-        # axis as missing with false readiness and reason 6. When the research
-        # axis needs no further masking, borrow those immutable buffers.
-        start = first_signal - history_start
-        log("calculate", progress=1)
-        return (batch['value'], batch['value'][start:], batch['valid'][start:],
-                batch['ready'][start:], batch['reason'][start:])
+def panel_from_payload(payload, symbols, end_date):
+    """Convert a fixture or market_matrix payload into a unified FactorPanel."""
+    historical = [frame for frame in payload["frames"] if frame["date"] <= end_date]
+    n_t = len(historical)
+    n_s = len(symbols)
+    dates = [frame["date"] for frame in historical]
+    timestamps = np.array([np.datetime64(f"{d}T15:00:00", "ns") for d in dates])
+    quotes = payload.get("quotes")
+    field_arrays = {}
 
-    all_factors = np.full((count, width), np.nan, dtype=np.float64)
-    valid = np.zeros((count - first_signal, width), dtype=bool)
-    ready = np.zeros_like(valid)
-    reasons = np.full(valid.shape, 6, dtype=np.uint8)  # outside_universe
-    calculation_to_research = np.full(len(evaluator.symbols), -1, dtype=np.intp)
-    for n, symbol in enumerate(symbols):
-        index = evaluator.columns.get(symbol)
-        if index is not None:
-            calculation_to_research[index] = n
-    if batch is not None:
-        indices = batch['indices']
-        columns = np.flatnonzero(calculation_to_research >= 0)
-        targets = calculation_to_research[columns]
-        full_axis = (len(columns) == len(evaluator.symbols)
-                     and np.array_equal(targets, np.arange(width)))
-        member = membership[indices[:, None], targets]
-        values = batch['value'] if full_axis else batch['value'][:, columns]
-        all_factors[indices[:, None], targets] = np.where(member, values, np.nan)
-        published = np.array([index - first_signal in rebalance for index in indices], dtype=bool)
-        output_rows = (indices[published] - first_signal)[:, None]
-        observed = member[published]
-        for name, output in [('valid', valid), ('ready', ready), ('reason', reasons)]:
-            values = batch[name] if full_axis else batch[name][:, columns]
-            values = values[published]
-            output[output_rows, targets] = (np.where(observed, values, 6) if name == 'reason'
-                                            else values & observed)
-        log("calculate", progress=1)
+    if quotes is not None:
+        q_symbols = list(quotes["symbols"])
+        q_values = np.asarray(quotes["values"], dtype=np.float64)[:, :n_t]
+        q_fields = tuple(quotes.get("fields", ()))
+        sym_lookup = {s: idx for idx, s in enumerate(q_symbols)}
+        col_indices = [sym_lookup.get(s, -1) for s in symbols]
+        stored_adj = quotes.get("adjustment")
+        q_ratio = None
+        if stored_adj is not None and "q" in stored_adj:
+            raw_q = np.asarray(stored_adj["q"], dtype=np.float64)[:n_t]
+            if q_symbols == list(symbols):
+                q_ratio = raw_q
+            else:
+                q_ratio = np.ones((n_t, n_s), dtype=np.float64)
+                for dst, src in enumerate(col_indices):
+                    if src >= 0:
+                        q_ratio[:, dst] = raw_q[:, src]
+        for f_idx, fname in enumerate(q_fields):
+            if q_symbols == list(symbols):
+                mat = np.ascontiguousarray(q_values[f_idx], dtype=np.float64)
+            else:
+                mat = np.full((n_t, n_s), np.nan, dtype=np.float64)
+                for dst, src in enumerate(col_indices):
+                    if src >= 0:
+                        mat[:, dst] = q_values[f_idx, :, src]
+            if q_ratio is not None:
+                if fname in PRICE_FIELDS:
+                    mat = mat * q_ratio
+                elif fname == "volume":
+                    with np.errstate(divide="ignore", invalid="ignore"):
+                        mat = np.where(q_ratio > 0, mat / q_ratio, np.nan)
+            field_arrays[fname] = np.ascontiguousarray(mat, dtype=np.float64)
     else:
-        for index in indices:
-            offset = index - first_signal
-            state = evaluator.evaluate_arrays(index)
-            targets = calculation_to_research[state['columns']]
-            keep = targets >= 0
-            keep[keep] &= membership[index, targets[keep]]
-            selected = targets[keep]
-            all_factors[index, selected] = state['value'][keep]
-            if offset in rebalance:
-                valid[offset, selected] = state['valid'][keep]
-                ready[offset, selected] = state['ready'][keep]
-                reasons[offset, selected] = state['reason'][keep]
-            if index % 100 == 0:
-                log("calculate", progress=round((index + 1) / len(evaluator.frames), 4))
-    return all_factors, all_factors[first_signal:], valid, ready, reasons
+        field_names = []
+        seen_fields = set()
+        for frame in historical:
+            for row in frame.get("rows", {}).values():
+                for k in row.keys():
+                    if k not in seen_fields:
+                        seen_fields.add(k)
+                        field_names.append(k)
+        for fname in field_names:
+            mat = np.full((n_t, n_s), np.nan, dtype=np.float64)
+            for t, frame in enumerate(historical):
+                rows = frame.get("rows", {})
+                for j, sym in enumerate(symbols):
+                    val = rows.get(sym, {}).get(fname)
+                    if val is not None:
+                        try:
+                            mat[t, j] = float(val)
+                        except (TypeError, ValueError):
+                            mat[t, j] = np.nan
+            field_arrays[fname] = mat
+
+    if "value" not in field_arrays and "close" in field_arrays:
+        field_arrays["value"] = field_arrays["close"]
+
+    valid_mask = np.ones((n_t, n_s), dtype=bool)
+    signal_mask = np.ones(n_t, dtype=bool)
+    return historical, FactorPanel(
+        timestamps=timestamps,
+        dates=dates,
+        symbols=list(symbols),
+        fields=field_arrays,
+        valid_mask=valid_mask,
+        signal_mask=signal_mask,
+        frequency="1d",
+        start_date=dates[0] if dates else "",
+        end_date=dates[-1] if dates else "",
+        snapshot_id=str(payload.get("snapshot_id", "")),
+        datasets_used=[str(payload.get("provider", "fixture"))],
+        source_type=str(payload.get("provider", "fixture")),
+    )
+
+
+def evaluate_via_factor_engine(indicator, panel, all_members, first_signal, rebalance):
+    """Run indicator through the unified C++20 FactorComputeEngine and map publication arrays."""
+    engine = FactorComputeEngine(indicator)
+    res = engine.execute_panel(panel)
+    count, width = all_members.shape
+    raw_values = np.asarray(res.values, dtype=np.float64)
+    all_factors = np.where(all_members, raw_values, np.nan)
+
+    n_research = count - first_signal
+    valid = np.zeros((n_research, width), dtype=bool)
+    ready = np.zeros((n_research, width), dtype=bool)
+    reasons = np.full((n_research, width), 6, dtype=np.uint8)  # 6 = outside_universe
+
+    rebalance_mask = np.zeros(n_research, dtype=bool)
+    for idx in rebalance:
+        if 0 <= idx < n_research:
+            rebalance_mask[idx] = True
+
+    res_pub = res.published_mask[first_signal:]
+    res_ready = res.ready_mask[first_signal:]
+    res_valid = res.value_valid_mask[first_signal:]
+    res_members = all_members[first_signal:]
+
+    for offset in range(n_research):
+        if not rebalance_mask[offset]:
+            continue
+        mem = res_members[offset]
+        is_rdy = bool(res_ready[offset])
+        is_pub = bool(res_pub[offset])
+        val_ok = res_valid[offset] & is_pub & mem
+        valid[offset] = val_ok
+        ready[offset] = mem & is_rdy
+        r = np.full(width, 6, dtype=np.uint8)
+        r[mem & ~is_rdy] = 1        # not_ready
+        r[mem & is_rdy & ~val_ok] = 5  # nan_value / unpublished
+        r[val_ok] = 0               # ok
+        reasons[offset] = r
+
+    log("calculate", progress=1)
+    return res, all_factors, all_factors[first_signal:], valid, ready, reasons
 
 
 def _run_unified_worker(directory, request, factory):
@@ -157,7 +235,6 @@ def _run_unified_worker(directory, request, factory):
     (directory / "factor.py").write_text(request["source_code"])
     if factory is None:
         factor_cls = load_factor(directory / "factor.py", request["factor_class"], request.get("factor_params", {}))
-        # load_factor returns a zero-arg factory; inspect its class or wrap directly
         sample = factor_cls()
         cls = type(sample)
     else:
@@ -167,6 +244,13 @@ def _run_unified_worker(directory, request, factory):
     (directory / "result.json").write_text(json.dumps(result, ensure_ascii=False, allow_nan=False))
     (directory / "values-ready.json").write_text(json.dumps({"ready": True}))
     return result
+
+
+def _load_build_info():
+    path = Path(os.environ.get("FACTORPOOL_BUILD_INFO", "/opt/factorpool/build-info.json"))
+    if path.exists():
+        return json.loads(path.read_text())
+    return {"version": "unified-cpp20", "source": "local"}
 
 
 def run(directory, *, factory=None):
@@ -181,13 +265,17 @@ def run(directory, *, factory=None):
     provider = data.get("provider", "catalog")
     frequency = settings.get("frequency", data.get("frequency", "1d"))
     try:
-        import _factorpool_native as native
+        try:
+            from . import _factorpool_native as native
+        except ImportError:
+            import _factorpool_native as native
         has_native = True
     except ImportError:
         native = None
         has_native = False
     if (not has_native) or provider in ("catalog", "fqdb", "parquet") or frequency != "1d":
         return _run_unified_worker(directory, request, factory)
+
     validate(request)
     horizons, annual_days, decay_steps = report_options(request["analysis"])
     started = time.perf_counter()
@@ -195,16 +283,15 @@ def run(directory, *, factory=None):
     (directory / "factor.py").write_text(request["source_code"])
     if factory is None:
         factory = load_factor(directory / "factor.py", request["factor_class"], request.get("factor_params", {}))
-    # Pool owns the Indicator contract, reusing native numerical primitives;
-    # research never creates an Engine/Runtime or a trading account.
+
     indicator = factory()
     data = request["data"]
-    adapter = IndicatorAdapter(indicator)
-    warmup = indicator.warm_up_period
-    settings = request.get("brain_settings")
-    simulation_warmup = max(0, settings["decay"] - 1) if settings is not None else 0
+    warmup = max(1, int(getattr(indicator, "warm_up_period", 1) or 1))
+    brain_settings = request.get("brain_settings")
+    simulation_warmup = max(0, brain_settings["decay"] - 1) if brain_settings is not None else 0
     timings["prepare"] = time.perf_counter() - started
-    log("prepared", mode=adapter.mode, warmup=warmup)
+    log("prepared", mode="unified_cpp20", warmup=warmup)
+
     checkpoint = time.perf_counter()
     provider = data["provider"]
     if provider == "fixture":
@@ -213,20 +300,14 @@ def run(directory, *, factory=None):
             raise ValueError("Fixture universe is A/B/C")
     elif provider == "market_matrix":
         from .market_loader import load
-        extra = {"pasteurization": "OFF"} if settings is not None and settings["pasteurization"] == "OFF" else {}
-        from .adapter import indicator_fields
-        payload = load(data, max(1, warmup + simulation_warmup), max(horizons)*decay_steps,
-                       fields=indicator_fields(indicator), **extra)
-    elif provider in ("fqdb", "parquet", "catalog"):
-        from .data.factor_bridge import load_factor_market
-        from .adapter import indicator_fields
-        payload = load_factor_market(data, max(1, warmup + simulation_warmup), max(horizons)*decay_steps,
-                                     fields=indicator_fields(indicator))
+        extra = {"pasteurization": "OFF"} if brain_settings is not None and brain_settings["pasteurization"] == "OFF" else {}
+        payload = load(data, max(1, warmup + simulation_warmup), max(horizons) * decay_steps, **extra)
     else:
         raise ValueError(f"Unknown/unconfigured provider: {provider}")
     timings["read"] = time.perf_counter() - checkpoint
     return_policy, daily_return, return_price = return_contract(payload)
     log("loaded", provider=provider, frames=len(payload["frames"]), snapshot_id=payload["snapshot_id"])
+
     checkpoint = time.perf_counter()
     frames = payload["frames"]
     if any(a["date"] >= b["date"] for a, b in zip(frames, frames[1:])):
@@ -235,13 +316,12 @@ def run(directory, *, factory=None):
     if len(source_symbols) != len(set(source_symbols)):
         raise ValueError("Input symbols must be unique")
     symbols = sorted(source_symbols)
-    from .factor_matrix import FactorMatrix, signal_indices
-    evaluator = FactorMatrix(payload, indicator, factory, data['factor_end'])
-    first_signal = next((i for i, frame in enumerate(evaluator.frames)
-                         if frame['date'] >= data['factor_start']), None)
+
+    historical, panel = panel_from_payload(payload, symbols, data["factor_end"])
+    first_signal = next((i for i, frame in enumerate(historical)
+                         if frame["date"] >= data["factor_start"]), None)
     if first_signal is None:
         raise ValueError("No factor observations in requested date range")
-    historical = evaluator.frames
     research_frames = historical[first_signal:]
     dates = [frame["date"] for frame in research_frames]
     if not dates:
@@ -250,6 +330,7 @@ def run(directory, *, factory=None):
     signal_mask = np.zeros(len(dates), dtype=bool)
     signal_mask[list(rebalance)] = True
     count, width = len(historical), len(symbols)
+
     stored_members = payload.get("membership")
     if stored_members is not None:
         stored_members = np.asarray(stored_members, dtype=bool)
@@ -268,17 +349,17 @@ def run(directory, *, factory=None):
                 n = research_lookup.get(symbol)
                 if n is not None:
                     all_members[t, n] = True
-    all_factors, factors, valid, ready, reasons = factor_publications(
-        evaluator, symbols, all_members, first_signal, rebalance, simulation_warmup > 0)
+
+    engine_res, all_factors, factors, valid, ready, reasons = evaluate_via_factor_engine(
+        indicator, panel, all_members, first_signal, rebalance
+    )
     members = np.ascontiguousarray(all_members[first_signal:])
-    # Daily observations needed only by explicit Alpha decay remain in all_factors;
-    # the primary IC/group matrix still contains only the union of rebalance dates.
     if len(rebalance) < len(dates):
         members = members & signal_mask[:, None]
         if simulation_warmup > 0:
             factors = factors.copy()
             factors[~signal_mask] = np.nan
-    # Include every calendar day from first factor date and its future tail.
+
     tail = [f for f in frames if f["date"] >= dates[0]]
     if [f["date"] for f in tail[:len(dates)]] != dates:
         raise ValueError("Factor and price date axes differ")
@@ -295,15 +376,17 @@ def run(directory, *, factory=None):
             returns = np.ascontiguousarray(stored[first:, columns], dtype=np.float64)
     else:
         returns = returns_matrix(tail, symbols)
+
     terminal_rows = payload.get("terminal_exit_rows")
     if terminal_rows is not None:
         source_columns = {symbol: index for index, symbol in enumerate(source_symbols)}
         terminal_rows = [terminal_rows[source_columns[symbol]] for symbol in symbols]
         full_terminal_rows = np.asarray(terminal_rows, dtype=np.int64)
-        terminal_rows = [max(0, row-first_signal) if row >= 0 else -1 for row in terminal_rows]
+        terminal_rows = [max(0, row - first_signal) if row >= 0 else -1 for row in terminal_rows]
     else:
         full_terminal_rows = None
     timings["calculate"] = time.perf_counter() - checkpoint
+
     checkpoint = time.perf_counter()
     options = request["analysis"]
     from .reporting_options import trace_dates
@@ -311,21 +394,23 @@ def run(directory, *, factory=None):
     if any(day not in dates for day in requested_trace):
         raise ValueError("analysis.trace_dates must be actual signal dates in the loaded data")
     trace_indices = [dates.index(day) for day in requested_trace]
-    detail_rows = sum(len(symbols)*min(h, max(0, len(tail)-t-1))
+    detail_rows = sum(len(symbols) * min(h, max(0, len(tail) - t - 1))
                       for h in horizons for t in trace_indices if t % h == 0)
     if detail_rows > 50000:
         raise ValueError("Requested Alpha trace exceeds 50,000 rows; reduce signal dates, horizons or universe")
+
     transforms = {}
     alpha_weights = None
     target_constraints = []
     horizon_targets = None
-    if settings is not None and (settings["decay"] > 1 or settings["neutralization"] != "MARKET"
-                                 or settings["truncation"] != 0):
+    if brain_settings is not None and (
+        brain_settings["decay"] > 1
+        or brain_settings["neutralization"] != "MARKET"
+        or brain_settings["truncation"] != 0
+    ):
         from .simulation import alpha_targets, _decayed
         has_terminal_rows = full_terminal_rows is not None and np.any(full_terminal_rows >= 0)
-        # Decay sees daily observations (including warmup) once. Target
-        # normalization only needs the actual rebalance signals.
-        transformed = (_decayed(all_factors, all_members, settings["decay"])[first_signal:]
+        transformed = (_decayed(all_factors, all_members, brain_settings["decay"])[first_signal:]
                        if simulation_warmup else factors)
         target_members = all_members[first_signal:]
 
@@ -338,9 +423,9 @@ def run(directory, *, factory=None):
                 selection = ((full_terminal_rows < 0)[None, :]
                              | (rows[:, None] + first_signal + h < full_terminal_rows[None, :]))
             positions = {int(row): pos for pos, row in enumerate(rows)} if trace_indices else {}
-            requested = [positions[i] for i in trace_indices if i in positions and i+1 < len(tail)]
-            details = {} if requested or settings["truncation"] > 0 else None
-            targets = alpha_targets(observations, membership, settings, details=details,
+            requested = [positions[i] for i in trace_indices if i in positions and i + 1 < len(tail)]
+            details = {} if requested or brain_settings["truncation"] > 0 else None
+            targets = alpha_targets(observations, membership, brain_settings, details=details,
                                     trace_indices=requested, selection_membership=selection,
                                     transformed=observations)
             if not dense:
@@ -357,18 +442,17 @@ def run(directory, *, factory=None):
         if has_terminal_rows:
             def horizon_targets(h):
                 return targets_for_signals(h, np.arange(0, len(dates), h))
+
     prepared = native.prepare_research(factors, returns, members, alpha_weights, terminal_rows)
     result = native.analyze(prepared, options.get("groups", 3), options.get("min_ic_pairs", 3),
                             options.get("icir_ddof", 1), 1, 1)
-    # All value columns are complete after primary analysis. Publish only the
-    # closed immutable artifact; the worker still waits for the full report
-    # before making this task successful.
+
     export_started = time.perf_counter()
     forward_returns, groups = result.pop("forward_returns"), result.pop("groups")
     from .result_matrix import write_result_matrix
     value_artifact = write_result_matrix(directory / "values.matrix", dates, symbols, factors,
-                                        valid, ready, reasons, forward_returns, groups,
-                                        signal_indices=rebalance, threads=native.compute_threads())
+                                         valid, ready, reasons, forward_returns, groups,
+                                         signal_indices=rebalance, threads=native.compute_threads())
     del forward_returns, groups
     temporary = values_ready.with_suffix(".tmp")
     temporary.write_text(json.dumps(dict(version=1, artifact="values.matrix",
@@ -376,11 +460,12 @@ def run(directory, *, factory=None):
                                          sha256=value_artifact["sha256"]), allow_nan=False))
     temporary.replace(values_ready)
     timings["export"] = time.perf_counter() - export_started
+
     trace_info = dict(indices=trace_indices, symbols=symbols, transforms=transforms,
                       factor_arrays=dict(reason=reasons, valid=valid, ready=ready)) if trace_indices else None
     result["diagnostics"] = build_diagnostics(prepared, dates, [f["date"] for f in tail], options,
-                                             primary=result, trace_info=trace_info, rebalance_only=True,
-                                             horizon_targets=horizon_targets)
+                                              primary=result, trace_info=trace_info, rebalance_only=True,
+                                              horizon_targets=horizon_targets)
     conventions = result["diagnostics"]["conventions"]
     conventions.update(factor_sampling="per-horizon rebalance dates; primary 1D IC uses their union",
                        price_adjustment="forward only: historical price times Q ratio; volume divided by the same ratio",
@@ -393,17 +478,17 @@ def run(directory, *, factory=None):
             "Before each h-session holding period, exclude stocks whose known exclusive lifetime end "
             "is at or before signal+h; close prior holdings at the scheduled rebalance. "
             "Raw factors and stored daily returns are unchanged.")
-    if settings is not None:
+    if brain_settings is not None:
         from .simulation import ALPHA_POLICY, SETTINGS_SCOPE
-        conventions.update(brain_settings=deepcopy(settings), alpha_weights=ALPHA_POLICY,
+        conventions.update(brain_settings=deepcopy(brain_settings), alpha_weights=ALPHA_POLICY,
                            settings_scope=SETTINGS_SCOPE,
                            long_short="Group spread targets use long 0.5/short 0.5; Alpha gross/net depend on effective settings and need not remain 1/0 after truncation")
         from .reporting.partition import add_test_period
-        add_test_period(result["diagnostics"], settings["testPeriod"], data["factor_end"], annual_days, data["factor_start"])
-        if settings["truncation"] > 0:
+        add_test_period(result["diagnostics"], brain_settings["testPeriod"], data["factor_end"], annual_days, data["factor_start"])
+        if brain_settings["truncation"] > 0:
             constraints = [dict(item, date=dates[item["index"]]) for item in target_constraints]
             result["diagnostics"]["alpha_constraints"] = dict(
-                truncation=settings["truncation"], target_gross_reference=1,
+                truncation=brain_settings["truncation"], target_gross_reference=1,
                 policy="rebalance target cap without redistribution; infeasible full gross is reported, residual remains unallocated; no forced full investment",
                 feasibility_scope="total capacity N*cap only; not a side/net/redistribution solver; actual target gross and net are reported separately",
                 daily=constraints,
@@ -411,44 +496,71 @@ def run(directory, *, factory=None):
     from .reporting.pnl import add_amounts
     add_amounts(result["diagnostics"], options)
     timings["analysis"] = time.perf_counter() - checkpoint - timings["export"]
-    result.pop('daily')
+    result.pop("daily")
     timings["analysis_export"] = time.perf_counter() - checkpoint
-    build_info = json.loads(Path(os.environ.get("FACTORPOOL_BUILD_INFO", "/opt/factorpool/build-info.json")).read_text())
-    result["metadata"] = dict(build=build_info, execution_mode=adapter.mode, warm_up_period=warmup,
-        source_sha256=hashlib.sha256(request["source_code"].encode()).hexdigest(), snapshot_id=payload["snapshot_id"],
-        provider=provider, synthetic=payload["synthetic"], frequency="1d", adjustment="raw", timezone="Asia/Shanghai",
-        return_interval="signal close to next close; daily R[t+1] follows return_policy", return_policy=deepcopy(return_policy), daily_return=daily_return, group_ties="value then symbol; split ties", group_insufficient="empty groups allowed",
-        group_weight="equal among available returns", cumulative="nonoverlapping one-day; invalid after a missing interval",
-        ic_rank_ties="average", icir_ddof=options.get("icir_ddof", 1), annualized=False,
+    build_info = _load_build_info()
+    result["metadata"] = dict(
+        build=build_info,
+        execution_mode="unified_cpp20",
+        warm_up_period=warmup,
+        source_sha256=hashlib.sha256(request["source_code"].encode()).hexdigest(),
+        snapshot_id=payload["snapshot_id"],
+        provider=provider,
+        synthetic=payload["synthetic"],
+        frequency="1d",
+        adjustment="raw",
+        timezone="Asia/Shanghai",
+        return_interval="signal close to next close; daily R[t+1] follows return_policy",
+        return_policy=deepcopy(return_policy),
+        daily_return=daily_return,
+        group_ties="value then symbol; split ties",
+        group_insufficient="empty groups allowed",
+        group_weight="equal among available returns",
+        cumulative="nonoverlapping one-day; invalid after a missing interval",
+        ic_rank_ties="average",
+        icir_ddof=options.get("icir_ddof", 1),
+        annualized=False,
         annualized_scope="ICIR only; portfolio annualization is defined in diagnostics.conventions",
-        operator_contract="pool-indicator-2", shared_primitive_contract="ft-pool-1", forward_return_horizon=1, report_version=3, report_horizons=horizons, coverage_axis="historical universe membership", stage_seconds=timings, value_count=value_artifact["count"])
-    result["metadata"]["indicator_backend"] = "pool_native" if getattr(indicator, "_pool_ir", None) is not None else adapter.mode
+        operator_contract="pool-indicator-2",
+        shared_primitive_contract="ft-pool-1",
+        forward_return_horizon=1,
+        report_version=3,
+        report_horizons=horizons,
+        coverage_axis="historical universe membership",
+        stage_seconds=timings,
+        value_count=value_artifact["count"],
+        native_stats=dict(engine_res.native_stats),
+    )
+    result["metadata"]["indicator_backend"] = "unified_cpp20"
     if terminal_rows is not None:
         result["metadata"]["delisting_filter"] = "before each holding period; exclusive lifetime end > signal+h"
     from .operator_frontend import FRONTEND_VERSION
     result["metadata"]["public_operator_api"] = FRONTEND_VERSION
-    if getattr(indicator, "_pool_ir", None) is not None:
-        from .operators import CONTRACT
-        result["metadata"]["pool_operator_contract"] = deepcopy(CONTRACT)
     result["metadata"]["value_artifact"] = value_artifact
     result["metadata"]["compute_threads"] = native.compute_threads()
-    result["metadata"]["factor_price"] = 'quote_adjusted'
-    result["metadata"]["price_contract"] = evaluator.contract
+    result["metadata"]["factor_price"] = "quote_adjusted"
+    result["metadata"]["price_contract"] = "unified_factor_engine_quote_adjusted"
     result["metadata"]["rebalance_dates"] = [dates[i] for i in sorted(rebalance)]
-    result["metadata"]["factor_sampling"] = 'rebalance dates only; each holding horizon uses its own signal dates'
-    result["metadata"]["factor_state_inputs"] = ('daily factor observations required by configured Alpha decay'
-        if simulation_warmup > 0 else 'only the history needed at rebalance signals')
+    result["metadata"]["factor_sampling"] = "rebalance dates only; each holding horizon uses its own signal dates"
+    result["metadata"]["factor_state_inputs"] = (
+        "daily factor observations required by configured Alpha decay"
+        if simulation_warmup > 0 else "only the history needed at rebalance signals"
+    )
     result["metadata"]["signal_clock"] = dict(
-        date_axis="signal session", price_basis="same signal session close",
+        date_axis="signal session",
+        price_basis="same signal session close",
         visibility="only completed input frames through the signal session",
-        delay=1, returns="next trading session onward; no additional input shift")
+        delay=1,
+        returns="next trading session onward; no additional input shift",
+    )
     for key in ("source_config", "workspace_config", "effective_config", "brain_settings"):
-        result["metadata"][key] = deepcopy(request[key])
+        if key in request:
+            result["metadata"][key] = deepcopy(request[key])
     result["metadata"]["simulation_warm_up_period"] = simulation_warmup
     temporary = directory / "result.tmp.json"
     temporary.write_text(json.dumps(result, ensure_ascii=False, allow_nan=False))
     temporary.rename(directory / "result.json")
-    log("complete", elapsed=time.perf_counter()-started, summary=result["summary"])
+    log("complete", elapsed=time.perf_counter() - started, summary=result["summary"])
 
 
 def main():
