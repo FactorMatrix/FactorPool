@@ -85,6 +85,7 @@ class DataServiceHandler:
             is_event=payload.get("is_event"),
             is_intraday=payload.get("is_intraday"),
             partitioning=payload.get("partitioning", "hive"),
+            date_encoding=payload.get("date_encoding") or None,
             field_semantics=payload.get("field_semantics") or {},
             field_descriptions=payload.get("field_descriptions") or {},
             field_units=payload.get("field_units") or {},

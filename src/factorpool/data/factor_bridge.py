@@ -21,7 +21,7 @@ from typing import Any, Iterator, Sequence
 import numpy as np
 import pandas as pd
 
-from .adapter import DatasetMetadata
+from .adapter import AUTO_AXIS, DatasetMetadata
 from .alignment import align_datasets
 from .calendar import (
     MarketSessionProfile,
@@ -92,6 +92,10 @@ def parse_field_bindings(fields_map: dict[str, str]) -> list[FieldBinding]:
     return bindings
 
 
+def _axis_arg(spec: dict[str, Any], key: str) -> str | None:
+    return spec[key] if key in spec else AUTO_AXIS
+
+
 def build_catalog_from_config(
     data: dict[str, Any],
     *,
@@ -110,6 +114,17 @@ def build_catalog_from_config(
             market=str(data.get("market") or "custom"),
             asset=str(data.get("asset") or "stock"),
             category=str(data.get("category") or "base"),
+            instrument_column=_axis_arg(data, "instrument_column"),
+            time_column=_axis_arg(data, "time_column"),
+            date_column=_axis_arg(data, "date_column"),
+            disclosed_column=_axis_arg(data, "disclosed_column"),
+            report_period_column=_axis_arg(data, "report_period_column"),
+            is_financial=data.get("is_financial"),
+            is_event=data.get("is_event"),
+            is_intraday=data.get("is_intraday"),
+            partitioning=data.get("partitioning", "hive"),
+            date_encoding=data.get("date_encoding"),
+            field_semantics=data.get("field_semantics"),
         )
     else:
         cat = DataCatalog(
@@ -128,10 +143,16 @@ def build_catalog_from_config(
                     market=str(ds_spec.get("market") or "custom"),
                     asset=str(ds_spec.get("asset") or "stock"),
                     category=str(ds_spec.get("category") or "custom"),
-                    instrument_column=ds_spec.get("instrument_column"),
-                    date_column=ds_spec.get("date_column"),
-                    disclosed_column=ds_spec.get("disclosed_column"),
-                    report_period_column=ds_spec.get("report_period_column"),
+                    instrument_column=_axis_arg(ds_spec, "instrument_column"),
+                    time_column=_axis_arg(ds_spec, "time_column"),
+                    date_column=_axis_arg(ds_spec, "date_column"),
+                    disclosed_column=_axis_arg(ds_spec, "disclosed_column"),
+                    report_period_column=_axis_arg(ds_spec, "report_period_column"),
+                    is_financial=ds_spec.get("is_financial"),
+                    is_event=ds_spec.get("is_event"),
+                    is_intraday=ds_spec.get("is_intraday"),
+                    partitioning=ds_spec.get("partitioning", "hive"),
+                    date_encoding=ds_spec.get("date_encoding"),
                     field_semantics=ds_spec.get("field_semantics"),
                 )
     return cat

@@ -289,5 +289,59 @@ class LeftClosedRightOpenAndUnifiedIOTests(unittest.TestCase):
             self.assertTrue(np.all(np.isfinite(res.values)))
 
 
+    def test_05_factor_bridge_and_data_handler_preserve_auto_axis_and_date_encoding(self):
+        from factorpool.data.factor_bridge import build_catalog_from_config
+        from services.data_service.data_handler import DataServiceHandler
+
+        with tempfile.TemporaryDirectory() as tmp:
+            pq_path = Path(tmp) / "int_yyyymmdd.parquet"
+            df = pd.DataFrame({
+                "instrument": ["000001.SZ", "000001.SZ", "600000.SH", "600000.SH"],
+                "trading_date": [20240506, 20240507, 20240506, 20240507],
+                "close": [10.0, 10.5, 8.0, 8.2],
+            })
+            df.to_parquet(pq_path, index=False)
+
+            # Inline datasets in config must keep AUTO_AXIS when columns are omitted and forward date_encoding
+            cat = build_catalog_from_config({
+                "datasets": [
+                    {
+                        "dataset_id": "custom/inline_int/1d",
+                        "path": str(pq_path),
+                        "frequency": "1d",
+                        "date_encoding": "yyyymmdd",
+                    }
+                ],
+                "parquet_path": str(pq_path),
+                "dataset": "custom/primary_int/1d",
+                "date_encoding": "yyyymmdd",
+            })
+            meta_inline = cat.get_dataset("custom/inline_int/1d")
+            self.assertEqual(meta_inline.instrument_column, "instrument")
+            self.assertEqual(meta_inline.date_encoding, "yyyymmdd")
+            reader = DataReader(cat)
+            out, _ = reader.read("custom/inline_int/1d", fields=["close"], start_date="2024-05-07", end_date="2024-05-07")
+            self.assertEqual(len(out), 2)
+            self.assertEqual(sorted(out["instrument"].tolist()), ["000001.SZ", "600000.SH"])
+
+            # DataServiceHandler must also forward date_encoding
+            handler = DataServiceHandler(catalog=DataCatalog(adapter_mode="parquet"))
+            reg = handler.register_dataset({
+                "dataset_id": "custom/rpc_int/1d",
+                "path": str(pq_path),
+                "frequency": "1d",
+                "date_encoding": "yyyymmdd",
+            })
+            self.assertTrue(reg["registered"])
+            self.assertEqual(handler.catalog.get_dataset("custom/rpc_int/1d").date_encoding, "yyyymmdd")
+            prev = handler.preview({
+                "dataset": "custom/rpc_int/1d",
+                "fields": ["close"],
+                "start_date": "2024-05-07",
+                "end_date": "2024-05-07",
+            })
+            self.assertEqual(prev["row_count"], 2)
+
+
 if __name__ == "__main__":
     unittest.main()

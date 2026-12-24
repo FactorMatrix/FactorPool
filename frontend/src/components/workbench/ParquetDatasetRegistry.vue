@@ -14,6 +14,7 @@ const market = ref("custom");
 const asset = ref("generic");
 const instrumentColumn = ref("");
 const timeColumn = ref("");
+const dateEncoding = ref("");
 const isFinancial = ref(false);
 const semanticsText = ref("");
 
@@ -48,6 +49,9 @@ function submit() {
   }
   if (timeColumn.value.trim() !== "") {
     payload.time_column = timeColumn.value.trim() === "NONE" ? null : timeColumn.value.trim();
+  }
+  if (dateEncoding.value) {
+    payload.date_encoding = dateEncoding.value;
   }
   emit("register", payload);
 }
@@ -108,6 +112,15 @@ function submit() {
       <label>
         <span>时间列（留空自动识别，填 NONE 强制为空）</span>
         <input v-model="timeColumn" placeholder="trading_date / date / NONE" />
+      </label>
+
+      <label>
+        <span>日期编码（可选）</span>
+        <select v-model="dateEncoding">
+          <option value="">自动识别（date / timestamp / ISO 字符串）</option>
+          <option value="yyyymmdd">yyyymmdd（整型 YYYYMMDD）</option>
+          <option value="non_iso">non_iso（非 ISO 日期字符串）</option>
+        </select>
       </label>
 
       <label>

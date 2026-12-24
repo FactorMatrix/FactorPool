@@ -17,8 +17,9 @@ src/factorpool/
 │   ├── reader.py            # 统一数据读取接口（列裁剪、谓词下推、分区筛选、批量流式读取 read_batches）
 │   ├── adapters/
 │   │   ├── __init__.py
-│   │   ├── parquet.py       # 通用 Parquet 适配器（基于 PyArrow Dataset）
-│   │   └── fqdb.py          # FQDB 本地 Catalog v6 适配器（无 SDK 直读）与可选 SDK 适配器
+│   │   ├── _arrow_io.py     # 统一 Arrow [start, next_day) 日期过滤、临时列投影与分批读取
+│   │   ├── parquet.py       # 通用 Parquet 适配器（基于 PyArrow Dataset，支持 date_encoding）
+│   │   └── fqdb.py          # FQDB 本地 Catalog v6 适配器（无 SDK 直读，复用 _arrow_io）
 │   ├── calendar.py          # 交易日历、交易时段（SessionSpec）与按频率预热窗口
 │   ├── alignment.py         # 显式多数据集对齐（防静默笛卡尔膨胀）
 │   ├── semantics.py         # 字段语义分类（拒绝猜测未知财务语义，支持显式配置）
@@ -28,11 +29,12 @@ src/factorpool/
 ├── compute/                 # 基础数据与财务口径计算引擎
 ├── consolidators/           # LEAN 风格独立聚合器（base.py / time.py / calendar.py）
 ├── factor_engine.py         # 统一解耦的通用因子计算引擎（支持流式分块 Parquet 输出与跨块状态保持）
-├── entry.py                 # 因子计算主入口（compute_factor / compute_factor_on_panel / compute_factor_streaming）
-├── indicator.py             # LEAN 风格 PythonIndicator 基类与多聚合器注册
-├── operator_frontend.py     # BRAIN 风格 66 算子前端（直连 C++20 _factorpool_native）
+├── entry.py                 # LEAN 风格 PythonIndicator 基类与多聚合器注册
+├── native_ops.py            # 66 个 C++20 原生算子统一桥接（_factorpool_native）
+├── operator_frontend.py     # BRAIN 风格 66 算子前端元数据与校验
 ├── multi_freq_engine.py     # 统一多频率仿真封装（委托 FactorComputeEngine）
 ├── runner.py                # 因子脚本加载与执行器（统一委托 FactorComputeEngine）
+├── config.py / settings.py  # 三层 Config 与前端 Workspace Settings 规范定义
 ├── script.py                # 三层 Config（settings / data / factor）解析与前端覆盖合并
 └── simulation.py            # 回测与信号衰减（衰减路径统一复用 _factorpool_native）
 
@@ -61,6 +63,9 @@ catalog.register_parquet("macro/cpi", "/data/cpi.parquet", frequency="1M", instr
 
 # 4. 注册无标的列且无时间列的静态映射表
 catalog.register_parquet("ref/sectors", "/data/sectors.parquet", frequency="static", instrument_column=None, time_column=None)
+
+# 4b. 注册整型 YYYYMMDD 日期列的 Parquet（显式声明 date_encoding，不猜测）
+catalog.register_parquet("custom/int_bars/1d", "/data/int_bars.parquet", frequency="1d", date_column="trade_dt", date_encoding="yyyymmdd")
 
 # 5. 注册财务 Parquet（显式声明字段语义，不猜测）
 catalog.register_parquet(
