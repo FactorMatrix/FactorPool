@@ -17,7 +17,7 @@ const defaults = () => ({
     frequency: "1d",
     start_date: "2016-01-01",
     end_date: "2026-01-01",
-    delay: 1,
+    delay: 0,
     decay: 0,
     neutralization: "MARKET",
     truncation: 0,

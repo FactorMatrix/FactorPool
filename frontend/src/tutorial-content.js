@@ -12,7 +12,7 @@ config = {
     "factor": {"period": 3},
     "analysis": {"groups": 3, "horizons": [1]},
     "settings": {
-        "delay": 1,
+        "delay": 0,
         "decay": 0,
         "neutralization": "MARKET",
         "truncation": 0,
@@ -43,7 +43,7 @@ export const settingHints = {
   decay: "Alpha 目标生成前的线性衰减：0 关闭、1 恒等、2..512 越近期权重越高。它与 analysis.decay_steps 的预测力诊断不同。",
   neutralization: "NONE 不减均值；MARKET 对当日有效截面减算术均值，随后 L1 归一。行业和风险模型选项缺数据。",
   truncation: "0 关闭；正数限制单只股票的绝对目标权重，未分配的 gross 保留。它不是因子值去极值。",
-  delay: "当前只支持 1：信号日收盘形成因子，收益从下一交易日起计算。",
+  delay: "统一按基础 frequency 的 bar 数延迟：t 收盘发布的信号在 t+delay 收盘生效并获取 R[t+delay+1] 起收益（默认 0）。",
   testPeriod: "从研究结束日向前划出测试期，例如 P30D、P2W、P1Y6M；P0Y0M 不划分。",
   visualization: "True 展示图表；False 关闭图表，数值与结果导出仍保留。",
   universe: "默认使用 all_a_dynamic 历史动态全 A；自选池应覆盖足够大的研究范围。指数池和 TOPxxx 需要对应的真实股票池数据。",

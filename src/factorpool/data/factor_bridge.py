@@ -461,9 +461,12 @@ def load_factor_panel(
 
     primary_bindings = by_dataset.get(primary_ds, [])
     primary_field_names = list(dict.fromkeys(b.field_name for b in primary_bindings))
-    # Always include close from primary dataset if available for valuation/return calculations
-    include_eval_close = "close" in primary_available and "close" not in primary_field_names
-    read_primary_fields = primary_field_names + (["close"] if include_eval_close else [])
+    # Always include valuation/return fields from primary dataset if available
+    eval_auto_fields = [
+        f for f in ("close", "prev_close", "volume", "amount")
+        if f in primary_available and f not in primary_field_names
+    ]
+    read_primary_fields = primary_field_names + eval_auto_fields
 
     read_end = f"{expanded_end} 23:59:59" if frequency != "1d" else expanded_end
     primary_df, primary_meta = reader.read(
@@ -489,8 +492,9 @@ def load_factor_panel(
     aligned = work[base_cols].copy()
     for b in primary_bindings:
         aligned[b.alias] = pd.to_numeric(work[b.field_name], errors="coerce")
-    if "close" not in aligned.columns and "close" in work.columns:
-        aligned["close"] = pd.to_numeric(work["close"], errors="coerce")
+    for auto_col in ("close", "prev_close", "volume", "amount"):
+        if auto_col not in aligned.columns and auto_col in work.columns:
+            aligned[auto_col] = pd.to_numeric(work[auto_col], errors="coerce")
     aligned = aligned.sort_values(["_ts", "_inst_str"], kind="mergesort").drop_duplicates(
         subset=["_ts", "_inst_str"], keep="last"
     ).reset_index(drop=True)
@@ -553,7 +557,8 @@ def load_factor_panel(
     valid_mask = np.zeros((n_t, n_s), dtype=bool)
     valid_mask[t_codes, s_codes] = True
 
-    field_aliases = list(dict.fromkeys([b.alias for b in bindings] + (["close"] if "close" in aligned.columns else [])))
+    auto_present = [c for c in ("close", "prev_close", "volume", "amount") if c in aligned.columns]
+    field_aliases = list(dict.fromkeys([b.alias for b in bindings] + auto_present))
     field_arrays: dict[str, np.ndarray] = {}
     for alias in field_aliases:
         arr = np.full((n_t, n_s), np.nan, dtype=np.float64)
