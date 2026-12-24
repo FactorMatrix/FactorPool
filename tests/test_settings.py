@@ -1,117 +1,278 @@
-"""Local BRAIN-style controls must be explicit, effective or rejected."""
+"""Unified 3-group config (settings / data / factor) validation and override tests."""
 from copy import deepcopy
 import unittest
 
-from factorpool.config import effective_config
+from factorpool.config import (
+    DEFAULT_CONFIG,
+    effective_config,
+    merge_config,
+    merge_config_with_sources,
+    normalize_config,
+)
 from factorpool.script import bind_request, parse_source
-from factorpool.settings import normalize_settings
+from factorpool.settings import DEFAULT_SETTINGS, normalize_settings
 
 
-DATA = dict(provider='fixture', universe='fixture')
+def make_script(config=None):
+    if config is None:
+        cfg_line = ""
+        run_call = "    Factor.run()"
+    else:
+        cfg_line = "config = " + repr(config) + "\n\n"
+        run_call = "    Factor.run(config)"
+    return (
+        "from factorpool import PythonIndicator\n\n"
+        + cfg_line
+        + "class Factor(PythonIndicator):\n"
+        "    def __init__(self, period=20):\n"
+        "        super().__init__()\n"
+        "        self.period = period\n\n"
+        "    def update(self, input):\n"
+        "        return True\n\n"
+        'if __name__ == "__main__":\n'
+        + run_call
+        + "\n"
+    )
 
 
-def settings_script(settings=None):
-    config = dict(base=dict(start_date='2024-01-04', end_date='2024-01-04'),
-                  data=deepcopy(DATA), factor=dict(period=3))
-    if settings is not None:
-        config['settings'] = deepcopy(settings)
-    source = ('from factorpool import PythonIndicator\n\nconfig = '+repr(config)+'''
-
-class Factor(PythonIndicator):
-    pass
-
-if __name__ == "__main__":
-    Factor.run(config)
-''')
-    return source, config
-
-
-class SettingsTests(unittest.TestCase):
-    def test_local_defaults_are_complete_and_universe_does_not_alias_input(self):
-        data = dict(provider='market_matrix', universe=['A', 'B'])
+class UnifiedSettingsTests(unittest.TestCase):
+    def test_defaults_are_complete_snake_case_and_immutable(self):
         supplied = {}
-        settings = normalize_settings(supplied, data)
-        self.assertEqual(settings, dict(instrumentType='EQUITY', region='CHN', universe=['A', 'B'],
-                                        language='PYTHONINDICATOR', delay=1, decay=0, truncation=0,
-                                        neutralization='MARKET', pasteurization='ON', unitHandling='OFF',
-                                        nanHandling='OFF', testPeriod='P0Y0M', visualization=True,
-                                        maxTrade='OFF', maxPosition='OFF', simulationMode='FULL'))
+        settings = normalize_settings(supplied)
+        self.assertEqual(settings, DEFAULT_SETTINGS)
+        self.assertEqual(
+            set(settings.keys()),
+            {
+                "instrument_type", "region", "universe", "frequency",
+                "start_date", "end_date", "delay", "decay",
+                "neutralization", "truncation", "pasteurization",
+                "nan_handling", "test_period",
+            },
+        )
         self.assertEqual(supplied, {})
-        settings['universe'].append('C')
-        self.assertEqual(data['universe'], ['A', 'B'])
+        custom_u = normalize_settings({"universe": ["000001.XSHE", "000002.XSHE"]})
+        custom_u["universe"].append("600000.XSHG")
+        self.assertEqual(DEFAULT_SETTINGS["universe"], "ALL_A")
 
-    def test_supported_controls_are_preserved_without_mutating_source_settings(self):
-        supplied = dict(decay=3, truncation=.12, neutralization='NONE', pasteurization='OFF',
-                        testPeriod='P6M', visualization=False)
+    def test_supported_controls_including_multifrequency_and_delay_zero(self):
+        supplied = {
+            "instrument_type": "EQUITY",
+            "region": "CHN",
+            "universe": ["000001.XSHE", "600000.XSHG"],
+            "frequency": "1m",
+            "start_date": "2024-01-01",
+            "end_date": "2024-06-30",
+            "delay": 0,
+            "decay": 5,
+            "neutralization": "NONE",
+            "truncation": 0.08,
+            "pasteurization": "OFF",
+            "nan_handling": "OFF",
+            "test_period": "P6M",
+        }
         before = deepcopy(supplied)
-        normalized = normalize_settings(supplied, DATA)
-        for key, value in supplied.items():
-            self.assertEqual(normalized[key], value)
+        normalized = normalize_settings(supplied)
+        self.assertEqual(normalized, supplied)
         self.assertEqual(supplied, before)
-        for duration in ('P0Y0M', 'P1Y6M', 'P30D', 'P2W'):
-            self.assertEqual(normalize_settings(dict(testPeriod=duration), DATA)['testPeriod'], duration)
+        for freq in ("1d", "1m", "5m", "15m", "30m", "60m"):
+            self.assertEqual(normalize_settings({"frequency": freq})["frequency"], freq)
+        for duration in ("P0Y0M", "P1Y6M", "P30D", "P2W"):
+            self.assertEqual(normalize_settings({"test_period": duration})["test_period"], duration)
 
-    def test_unavailable_options_fail_with_the_setting_name(self):
-        unavailable = [('instrumentType', 'FUTURE'), ('region', 'USA'), ('universe', 'TOP3000'),
-                       ('language', 'FASTEXPR'), ('delay', 0), ('neutralization', 'SECTOR'),
-                       ('neutralization', 'INDUSTRY'), ('neutralization', 'SUBINDUSTRY'),
-                       ('unitHandling', 'VERIFY'), ('nanHandling', 'ON'), ('maxTrade', 'ON'),
-                       ('maxPosition', 'ON'), ('simulationMode', 'QUICK')]
-        for key, value in unavailable:
-            with self.subTest(key=key, value=value):
+    def test_legacy_camel_case_and_prohibited_settings_are_rejected(self):
+        legacy = [
+            ("instrumentType", "EQUITY"),
+            ("nanHandling", "OFF"),
+            ("testPeriod", "P0Y0M"),
+            ("unitHandling", "OFF"),
+            ("maxTrade", "OFF"),
+            ("maxPosition", "OFF"),
+            ("simulationMode", "FULL"),
+        ]
+        for key, value in legacy:
+            with self.subTest(legacy_key=key):
                 with self.assertRaisesRegex(ValueError, key):
-                    normalize_settings({key: value}, DATA)
-        with self.assertRaisesRegex(ValueError, 'universe'):
-            normalize_settings({}, dict(provider='market_matrix', universe='TOP3000'))
+                    normalize_settings({key: value})
 
-    def test_invalid_values_do_not_turn_into_silent_defaults(self):
-        invalid = [('delay', True), ('delay', 2), ('decay', True), ('decay', -1),
-                   ('decay', 513), ('decay', 1.5), ('truncation', True), ('truncation', -.1),
-                   ('truncation', 1.1), ('truncation', float('nan')), ('truncation', float('inf')),
-                   ('pasteurization', True), ('pasteurization', 'MAYBE'), ('visualization', 'false'),
-                   ('testPeriod', 'P'), ('testPeriod', 'P-1Y'), ('testPeriod', 'P0.5Y'),
-                   ('testPeriod', 'PT1H'), ('testPeriod', 1)]
+        prohibited = [
+            "consolidator_frequency", "rebalance_frequency", "rebalance_time",
+            "daily_rebalance_limit", "t_plus_1", "order_matching", "margin",
+            "lookback", "selection_handling", "model", "epoch_count",
+        ]
+        for key in prohibited:
+            with self.subTest(prohibited_key=key):
+                with self.assertRaisesRegex(ValueError, key):
+                    normalize_settings({key: 1})
+
+    def test_invalid_values_never_fallback_to_defaults(self):
+        invalid = [
+            ("instrument_type", "FUTURE"),
+            ("region", "USA"),
+            ("universe", "TOP3000"),
+            ("universe", []),
+            ("universe", ["A", "A"]),
+            ("frequency", "1s"),
+            ("start_date", "not-a-date"),
+            ("end_date", "2010-01-01"),
+            ("delay", -1),
+            ("delay", True),
+            ("delay", 1.5),
+            ("decay", -1),
+            ("decay", False),
+            ("decay", 513),
+            ("truncation", True),
+            ("truncation", -0.1),
+            ("truncation", 1.1),
+            ("truncation", float("nan")),
+            ("truncation", float("inf")),
+            ("neutralization", "SECTOR"),
+            ("pasteurization", "MAYBE"),
+            ("nan_handling", "ON"),
+            ("test_period", "PT1H"),
+            ("test_period", "P-1Y"),
+        ]
         for key, value in invalid:
             with self.subTest(key=key, value=value):
                 with self.assertRaises(ValueError):
-                    normalize_settings({key: value}, DATA)
-        for supplied in (None, [], {'notASetting': 0}):
-            with self.subTest(supplied=supplied):
+                    normalize_settings({key: value})
+
+    def test_legacy_top_level_config_groups_and_data_conflicts_rejected(self):
+        for legacy_group in ("type", "base", "analysis", "selection", "combo"):
+            with self.subTest(group=legacy_group):
+                with self.assertRaisesRegex(ValueError, legacy_group):
+                    normalize_config({legacy_group: {}})
+        for moved in ("start_date", "end_date", "frequency", "universe"):
+            with self.subTest(moved=moved):
+                with self.assertRaisesRegex(ValueError, moved):
+                    normalize_config({"data": {moved: "1d"}})
+
+    def test_data_fields_mapping_validation(self):
+        cfg = normalize_config({
+            "data": {
+                "fields": {
+                    "close": "cn/stock/base/1d/close",
+                    "volume": "cn/stock/base/1d/volume",
+                    "pe": "cn/stock/financial/1d/pe_ttm",
+                }
+            }
+        })
+        self.assertEqual(cfg["user_data"]["fields"]["close"], "cn/stock/base/1d/close")
+        self.assertEqual(cfg["data"]["fields"]["pe"], "cn/stock/financial/1d/pe_ttm")
+        for bad_fields in (
+            {"123bad": "ds/close"},
+            {"time": "ds/close"},
+            {"close": "no_slash"},
+            {"close": "/close"},
+            {"close": "ds/"},
+        ):
+            with self.subTest(bad_fields=bad_fields):
                 with self.assertRaises(ValueError):
-                    normalize_settings(supplied, DATA)
+                    normalize_config({"data": {"fields": bad_fields}})
 
-    def test_recognized_super_and_ml_fields_are_explicitly_unsupported(self):
-        for key in ('lookback', 'selectionHandling', 'selectionLimit', 'componentActivation',
-                    'universeOverride', 'model', 'lossFunction', 'epochCount', 'earlyStop',
-                    'trainingPeriod', 'randomSeed'):
-            with self.subTest(key=key):
-                with self.assertRaisesRegex(ValueError, key):
-                    normalize_settings({key: 0}, DATA)
+    def test_override_precedence_falsy_values_and_source_attribution(self):
+        workspace = {
+            "settings": {
+                "frequency": "1d",
+                "delay": 2,
+                "decay": 5,
+                "truncation": 0.1,
+                "neutralization": "MARKET",
+            },
+            "data": {
+                "fields": {
+                    "close": "cn/stock/base/1d/close",
+                    "volume": "cn/stock/base/1d/volume",
+                }
+            },
+            "factor": {"period": 20, "flag": True},
+        }
+        python_cfg = {
+            "settings": {
+                "delay": 0,       # falsy override!
+                "decay": 0,       # falsy override!
+                "truncation": 0,  # falsy override!
+                "neutralization": "NONE",
+            },
+            "data": {
+                "fields": {
+                    "close": "cn/stock/base/1m/close",
+                }
+            },
+            "factor": {
+                "period": 10,
+                "flag": False,    # falsy override!
+            },
+        }
+        merged, sources, overridden = merge_config_with_sources(workspace, python_cfg)
+        self.assertEqual(merged["settings"]["delay"], 0)
+        self.assertEqual(merged["settings"]["decay"], 0)
+        self.assertEqual(merged["settings"]["truncation"], 0)
+        self.assertEqual(merged["settings"]["frequency"], "1d")
+        self.assertEqual(merged["settings"]["region"], "CHN")
+        self.assertEqual(merged["data"]["fields"]["close"], "cn/stock/base/1m/close")
+        self.assertEqual(merged["data"]["fields"]["volume"], "cn/stock/base/1d/volume")
+        self.assertEqual(merged["factor"]["period"], 10)
+        self.assertIs(merged["factor"]["flag"], False)
 
-    def test_source_settings_are_immutable_and_effective_settings_include_defaults(self):
-        source, config = settings_script(dict(neutralization='NONE', truncation=.2))
-        parsed = parse_source(source)
-        self.assertEqual(parsed['source_config'], config)
-        self.assertEqual(parsed['source_config']['settings'], dict(neutralization='NONE', truncation=.2))
-        self.assertEqual(parsed['brain_settings']['decay'], 0)
-        self.assertEqual(parsed['brain_settings']['neutralization'], 'NONE')
-        self.assertEqual(parsed['brain_settings']['truncation'], .2)
-        effective = effective_config(parsed)
-        self.assertEqual(effective['settings'], parsed['brain_settings'])
-        effective['settings']['truncation'] = .9
-        self.assertEqual(parsed['brain_settings']['truncation'], .2)
-        self.assertEqual(parsed['source_config'], config)
-        request = dict(name='settings fixture', source_code=source,
-                       brain_settings=dict(parsed['brain_settings'], truncation=.9))
-        with self.assertRaisesRegex(ValueError, 'brain_settings'):
-            bind_request(request)
+        self.assertEqual(sources["settings"]["delay"], "python")
+        self.assertEqual(sources["settings"]["frequency"], "workspace")
+        self.assertEqual(sources["settings"]["region"], "default")
+        self.assertEqual(sources["data"]["fields"]["close"], "python")
+        self.assertEqual(sources["data"]["fields"]["volume"], "workspace")
+        self.assertEqual(sources["factor"]["flag"], "python")
+        self.assertIn("settings.delay", overridden)
+        self.assertIn("settings.decay", overridden)
+        self.assertIn("data.fields.close", overridden)
+        self.assertIn("factor.flag", overridden)
+        self.assertNotIn("settings.frequency", overridden)
 
-    def test_omitted_settings_do_not_get_inserted_into_original_config(self):
-        source, config = settings_script()
-        parsed = parse_source(source)
-        self.assertNotIn('settings', parsed['source_config'])
-        self.assertEqual(parsed['source_config'], config)
-        self.assertEqual(parsed['brain_settings'], normalize_settings({}, parsed['data']))
-        bad_source, _ = settings_script(dict(nanHandling='ON'))
-        with self.assertRaisesRegex(ValueError, 'line .*nanHandling'):
-            parse_source(bad_source)
+    def test_script_parse_and_bind_request_preserve_sources_and_effective_config(self):
+        workspace = {
+            "settings": {
+                "frequency": "1d",
+                "start_date": "2024-01-01",
+                "end_date": "2024-06-30",
+                "delay": 1,
+                "decay": 3,
+            },
+            "data": {"fields": {"close": "cn/stock/base/1d/close"}},
+            "factor": {"period": 20},
+        }
+        source_cfg = {
+            "settings": {"decay": 0, "truncation": 0.08},
+            "factor": {"period": 5},
+        }
+        source = make_script(source_cfg)
+        parsed = parse_source(source, workspace)
+        self.assertEqual(parsed["source_config"], source_cfg)
+        self.assertEqual(parsed["settings"]["decay"], 0)
+        self.assertEqual(parsed["settings"]["truncation"], 0.08)
+        self.assertEqual(parsed["settings"]["start_date"], "2024-01-01")
+        self.assertEqual(parsed["factor_params"], {"period": 5})
+        self.assertEqual(parsed["config_sources"]["settings"]["decay"], "python")
+        self.assertEqual(parsed["config_sources"]["settings"]["start_date"], "workspace")
+        self.assertEqual(parsed["config_sources"]["settings"]["region"], "default")
+        self.assertEqual(
+            set(parsed["effective_config"].keys()),
+            {"settings", "data", "factor"},
+        )
+        # Re-bind succeeds when consistent and fails when tampered
+        req = dict(name="test", source_code=source, **parsed)
+        self.assertEqual(bind_request(req)["effective_config"], parsed["effective_config"])
+        tampered = deepcopy(req)
+        tampered["settings"]["decay"] = 9
+        with self.assertRaisesRegex(ValueError, "settings"):
+            bind_request(tampered)
+
+    def test_empty_or_absent_config_falls_back_to_workspace_and_defaults(self):
+        workspace = {"settings": {"frequency": "5m", "delay": 2}}
+        for src in (make_script({}), make_script(None)):
+            parsed = parse_source(src, workspace)
+            self.assertEqual(parsed["source_config"], {})
+            self.assertEqual(parsed["settings"]["frequency"], "5m")
+            self.assertEqual(parsed["settings"]["delay"], 2)
+            self.assertEqual(parsed["overridden_fields"], [])
+
+
+if __name__ == "__main__":
+    unittest.main()
