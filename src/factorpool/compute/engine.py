@@ -12,7 +12,7 @@ from ..data.alignment import align_datasets
 from ..data.calendar import build_trading_calendar
 from ..data.catalog import DataCatalog
 from ..data.errors import ErrorCode, FactorPoolComputeError
-from ..data.fqdb import DatasetMetadata
+from ..data.adapter import DatasetMetadata
 from ..data.pit import PitStatementLoader
 from ..data.reader import DataReader
 from .expression import evaluate_expression, parse_and_validate_expression
@@ -359,8 +359,31 @@ class ComputeEngine:
             if ds_id == primary_ds_id:
                 continue
             other_meta = metas[ds_id]
+            right_df = other
+            if not request.align_on:
+                rename_map: dict[str, str] = {}
+                if (
+                    base_meta.instrument_column
+                    and other_meta.instrument_column
+                    and base_meta.instrument_column != other_meta.instrument_column
+                    and other_meta.instrument_column in right_df.columns
+                    and base_meta.instrument_column not in right_df.columns
+                ):
+                    rename_map[other_meta.instrument_column] = base_meta.instrument_column
+                base_dt = base_meta.date_column or base_meta.time_column
+                other_dt = other_meta.date_column or other_meta.time_column
+                if (
+                    base_dt
+                    and other_dt
+                    and base_dt != other_dt
+                    and other_dt in right_df.columns
+                    and base_dt not in right_df.columns
+                ):
+                    rename_map[other_dt] = base_dt
+                if rename_map:
+                    right_df = right_df.rename(columns=rename_map)
             join_keys = list(request.align_on) if request.align_on else [
-                k for k in base_keys if k in other.columns
+                k for k in base_keys if k in right_df.columns
             ]
-            base = align_datasets(base, other, join_keys=join_keys, right_dataset=ds_id)
+            base = align_datasets(base, right_df, join_keys=join_keys, right_dataset=ds_id)
         return base, base_keys

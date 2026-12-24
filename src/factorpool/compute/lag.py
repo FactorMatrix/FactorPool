@@ -8,7 +8,7 @@ import numpy as np
 import pandas as pd
 
 from ..data.calendar import TradingCalendar, build_intraday_bar_timeline, shift_month_key
-from ..data.fqdb import DatasetMetadata
+from ..data.adapter import DatasetMetadata
 from .growth import growth_comparison_offset_delta
 from .spec import ComputeFieldSpec
 

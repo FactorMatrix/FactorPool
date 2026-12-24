@@ -1,4 +1,4 @@
-"""Bridge from unified factorpool.data (FQDB) to FactorPool's factor & backtest engine."""
+"""Bridge from unified factorpool.data (FQDB or standalone Parquet) to FactorPool's factor & backtest engine."""
 
 from __future__ import annotations
 
@@ -25,21 +25,31 @@ def load_factor_market(
     catalog: DataCatalog | None = None,
     fields: Sequence[str] | None = None,
 ) -> dict[str, Any]:
-    """Load daily bars from FQDB into the exact payload format expected by FactorMatrix/runner.
-
-    This connects FactorPool's existing Indicator & backtest engine directly to the
-    unified FQDB data layer without maintaining a separate raw data pipeline.
-    """
+    """Load daily bars from any DataCatalog source (FQDB or standalone Parquet) for FactorMatrix/runner."""
     dataset_id = str(data.get("dataset") or DEFAULT_BAR_DATASET)
     first = date.fromisoformat(str(data["factor_start"])).isoformat()
     last = date.fromisoformat(str(data["factor_end"])).isoformat()
     if last < first:
         raise ValueError("End precedes start")
 
-    cat = catalog or DataCatalog(
-        catalog_root=data.get("catalog_root"),
-        data_root=data.get("data_root"),
-    )
+    if catalog is not None:
+        cat = catalog
+    elif data.get("parquet_path") is not None:
+        cat = DataCatalog(adapter_mode="parquet")
+        cat.register_parquet(
+            dataset_id,
+            data["parquet_path"],
+            frequency=str(data.get("frequency") or "1d"),
+            market=str(data.get("market") or "custom"),
+            asset=str(data.get("asset") or "stock"),
+            category=str(data.get("category") or "base"),
+        )
+    else:
+        cat = DataCatalog(
+            catalog_root=data.get("catalog_root"),
+            data_root=data.get("data_root"),
+        )
+
     reader = DataReader(cat)
     calendar = build_trading_calendar(cat.trading_days(dataset_id))
     expanded_start = calendar.expand_start_date(first, max(1, warmup), frequency="1d")
@@ -64,7 +74,7 @@ def load_factor_market(
         end_date=expanded_end,
     )
     if df.empty:
-        raise ValueError(f"No FQDB market observations in requested range [{first}, {last}]")
+        raise ValueError(f"No market observations in requested range [{first}, {last}] for dataset {dataset_id}")
 
     inst_col = meta.instrument_column or "instrument"
     date_col = meta.date_column or "trading_date"
@@ -106,12 +116,14 @@ def load_factor_market(
     digest = hashlib.sha256(
         f"{dataset_id}|{all_dates[0]}|{all_dates[-1]}|{len(all_symbols)}|{len(all_dates)}".encode()
     ).hexdigest()[:16]
+    source_tag = meta.source_type or "parquet"
     return {
-        "provider": "fqdb",
+        "provider": str(data.get("provider") or source_tag),
+        "source_type": source_tag,
         "dataset": dataset_id,
         "adjustment": str(data.get("adjustment") or "raw"),
         "symbols": all_symbols,
         "frames": frames,
-        "snapshot_id": f"fqdb-{dataset_id.replace('/', '-')}-{digest}",
+        "snapshot_id": f"{source_tag}-{dataset_id.replace('/', '-')}-{digest}",
         "synthetic": False,
     }

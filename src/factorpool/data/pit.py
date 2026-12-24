@@ -7,7 +7,7 @@ from typing import Sequence
 import pandas as pd
 
 from .errors import ErrorCode, FactorPoolComputeError
-from .fqdb import DatasetMetadata
+from .adapter import DatasetMetadata
 from .reader import DataReader
 
 

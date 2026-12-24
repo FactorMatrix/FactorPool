@@ -1,4 +1,4 @@
-"""Field semantics classification grounded in FQDB Catalog schemas."""
+"""Vendor-agnostic field semantics classification grounded in dataset schemas and explicit overrides."""
 
 from __future__ import annotations
 
@@ -26,7 +26,7 @@ NUMERIC_ARROW_TYPES = frozenset({
     "decimal", "decimal128", "number",
 })
 
-# Point-in-time stock items located inside cashflow statement in FQDB schema.
+# Point-in-time stock items located inside cashflow statements.
 CASHFLOW_STOCK_FIELDS = frozenset({
     "opening_cash_and_cash_equivalents",
     "closing_cash_and_cash_equivalents",
