@@ -339,18 +339,15 @@ class NativeCSNamespace:
         self,
         x: Any,
         scale: float = 1.0,
-        longscale: float = 0.0,
-        shortscale: float = 0.0,
+        longscale: float | None = None,
+        shortscale: float | None = None,
     ) -> Any:
-        return self._ctx.call_cs(
-            "scale",
-            (x,),
-            options={
-                "scale": float(scale),
-                "longscale": float(longscale),
-                "shortscale": float(shortscale),
-            },
-        )
+        opts: dict[str, Any] = {"scale": float(scale)}
+        if longscale is not None:
+            opts["longscale"] = float(longscale)
+        if shortscale is not None:
+            opts["shortscale"] = float(shortscale)
+        return self._ctx.call_cs("scale", (x,), options=opts)
 
     def normalize(self, x: Any, useStd: bool = False, limit: float = 0.0) -> Any:
         return self._ctx.call_cs(

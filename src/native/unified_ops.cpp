@@ -160,9 +160,7 @@ public:
           window_(std::max<std::size_t>(1, window)),
           ddof_(ddof),
           n_symbols_(n_symbols),
-          cap_((op == FastRollOp::Delay || op == FastRollOp::Delta || op == FastRollOp::Returns)
-                   ? (window_ + 1)
-                   : window_) {
+          cap_(window_) {
         alloc(n_symbols_);
     }
 
@@ -219,10 +217,9 @@ public:
 
         const bool evicting = (filled_ == cap_);
         const std::size_t write_slot = head_;
-        const std::size_t oldest_slot = evicting ? head_ : 0;
 
         if (op_ == FastRollOp::Delay || op_ == FastRollOp::Delta || op_ == FastRollOp::Returns) {
-            // Delay/Delta/Returns need oldest element at oldest_slot before overwriting
+            // With cap_ == window_, when evicting==true, write_row[i] holds the exact value from window_ steps ago.
             double* write_row = ring_.data() + write_slot * n_symbols_;
             if (evicting) {
                 for (std::size_t i = 0; i < n_symbols_; ++i) {
@@ -242,22 +239,6 @@ public:
             } else {
                 for (std::size_t i = 0; i < n_symbols_; ++i) {
                     write_row[i] = x.at(i);
-                }
-                if (filled_ + 1 == cap_) {
-                    const double* old_row = ring_.data() + oldest_slot * n_symbols_;
-                    for (std::size_t i = 0; i < n_symbols_; ++i) {
-                        const double old_v = old_row[i];
-                        const double new_v = write_row[i];
-                        if (op_ == FastRollOp::Delay) {
-                            out[i] = old_v;
-                        } else if (op_ == FastRollOp::Delta) {
-                            out[i] = (std::isfinite(new_v) && std::isfinite(old_v)) ? (new_v - old_v) : kNaN;
-                        } else {
-                            out[i] = (std::isfinite(new_v) && std::isfinite(old_v) && old_v != 0.0)
-                                         ? (new_v / old_v - 1.0)
-                                         : kNaN;
-                        }
-                    }
                 }
             }
             advance_head();
@@ -867,7 +848,7 @@ PyObject* op_context_call_elem(PyObject*, PyObject* args) {
                 else if (op == "or") out[i] = (x != 0.0 || y != 0.0) ? 1.0 : 0.0;
                 else throw std::invalid_argument("Unknown binary elementwise op: " + op);
             }
-        } else if (n_args == 3) {
+        } else if (n_args == 3 && (op == "if_else" || op == "clip")) {
             const auto& a = *views[0];
             const auto& b = *views[1];
             const auto& c = *views[2];
@@ -881,15 +862,35 @@ PyObject* op_context_call_elem(PyObject*, PyObject* args) {
                         out[i] = std::isfinite(chosen) ? chosen : kNaN;
                     }
                 }
-            } else if (op == "clip") {
+            } else {
                 for (std::size_t i = 0; i < n; ++i) {
                     const double v = a.at(i), lo = b.at(i), hi = c.at(i);
                     if (std::isfinite(v) && std::isfinite(lo) && std::isfinite(hi)) {
                         out[i] = std::clamp(v, lo, hi);
                     }
                 }
-            } else {
-                throw std::invalid_argument("Unknown ternary elementwise op: " + op);
+            }
+        } else if (n_args >= 3 && (op == "add" || op == "subtract" || op == "multiply" || op == "min" || op == "max")) {
+            for (std::size_t i = 0; i < n; ++i) {
+                double acc = views[0]->at(i);
+                if (!std::isfinite(acc)) {
+                    out[i] = kNaN;
+                    continue;
+                }
+                bool ok = true;
+                for (std::size_t a = 1; a < n_args; ++a) {
+                    const double v = views[a]->at(i);
+                    if (!std::isfinite(v)) {
+                        ok = false;
+                        break;
+                    }
+                    if (op == "add") acc += v;
+                    else if (op == "subtract") acc -= v;
+                    else if (op == "multiply") acc *= v;
+                    else if (op == "min") acc = std::min(acc, v);
+                    else if (op == "max") acc = std::max(acc, v);
+                }
+                out[i] = (ok && std::isfinite(acc)) ? acc : kNaN;
             }
         } else {
             throw std::invalid_argument("Unsupported arity for elementwise op: " + op);
