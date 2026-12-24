@@ -23,7 +23,11 @@ import pandas as pd
 
 from .adapter import DatasetMetadata
 from .alignment import align_datasets
-from .calendar import build_trading_calendar
+from .calendar import (
+    MarketSessionProfile,
+    build_trading_calendar,
+    get_market_session_profile,
+)
 from .catalog import DataCatalog
 from .pit import PitStatementLoader
 from .reader import DataReader
@@ -219,6 +223,9 @@ def _merge_secondary_dataset(
     sec_meta: DatasetMetadata,
     sec_bindings: list[FieldBinding],
     primary_freq: str,
+    *,
+    session_profile: MarketSessionProfile | None = None,
+    availability_time: str | None = None,
 ) -> pd.DataFrame:
     """Align a secondary dataset onto base_df (_ts, _date_str, _inst_str) without lookahead."""
     rename_map = {b.field_name: b.alias for b in sec_bindings}
@@ -301,8 +308,14 @@ def _merge_secondary_dataset(
         work = sec_df[[sec_meta.date_column] + keep_cols].copy()
         work["_sec_ts"] = pd.to_datetime(work[sec_meta.date_column])
         if sec_meta.frequency == "1d" and primary_freq != "1d":
-            # Daily macro value becomes known at end of day (15:00) so intraday bars don't peek ahead
-            work["_sec_ts"] = work["_sec_ts"].dt.normalize() + pd.Timedelta(hours=15)
+            prof = session_profile or get_market_session_profile(None)
+            avail_t = availability_time or prof.daily_close_time
+            if isinstance(avail_t, str):
+                parts = [int(x) for x in avail_t.strip().split(":")]
+                delta = pd.Timedelta(hours=parts[0], minutes=parts[1] if len(parts) > 1 else 0, seconds=parts[2] if len(parts) > 2 else 0)
+            else:
+                delta = pd.Timedelta(hours=avail_t.hour, minutes=avail_t.minute, seconds=avail_t.second)
+            work["_sec_ts"] = work["_sec_ts"].dt.normalize() + delta
         elif primary_freq == "1d":
             work["_sec_ts"] = work["_sec_ts"].dt.normalize()
         work = work.drop(columns=[sec_meta.date_column]).rename(columns=rename_map)
@@ -336,8 +349,14 @@ def _merge_secondary_dataset(
 
     # Case 5: Cross-frequency panel dataset (e.g., daily indicator joined onto 1m bars -> backward as-of)
     if sec_meta.frequency == "1d" and primary_freq != "1d":
-        # Daily bar closes at 15:00:00; intraday bars strictly >= 15:00:00 can see it, morning bars see prior day
-        work["_sec_ts"] = work["_sec_ts"].dt.normalize() + pd.Timedelta(hours=15)
+        prof = session_profile or get_market_session_profile(None)
+        avail_t = availability_time or prof.daily_close_time
+        if isinstance(avail_t, str):
+            parts = [int(x) for x in avail_t.strip().split(":")]
+            delta = pd.Timedelta(hours=parts[0], minutes=parts[1] if len(parts) > 1 else 0, seconds=parts[2] if len(parts) > 2 else 0)
+        else:
+            delta = pd.Timedelta(hours=avail_t.hour, minutes=avail_t.minute, seconds=avail_t.second)
+        work["_sec_ts"] = work["_sec_ts"].dt.normalize() + delta
     work = work.sort_values(["_sec_ts", "_inst_str"], kind="mergesort")
     work = work.drop_duplicates(subset=["_inst_str", "_sec_ts"], keep="last")
     left = base_df.sort_values("_ts", kind="mergesort")
@@ -468,7 +487,17 @@ def load_factor_panel(
                 start_date=sec_start,
                 end_date=expanded_end,
             )
-        aligned = _merge_secondary_dataset(aligned, sec_df, sec_meta, sec_bindings, frequency)
+        market_profile = get_market_session_profile(data.get("market") or settings.get("market") or settings.get("region"))
+        avail_override = data.get("daily_availability_time") or settings.get("daily_availability_time")
+        aligned = _merge_secondary_dataset(
+            aligned,
+            sec_df,
+            sec_meta,
+            sec_bindings,
+            frequency,
+            session_profile=market_profile,
+            availability_time=avail_override,
+        )
 
     # Build vectorized (T, N) matrices via categorical index mapping (fast, no pivot overhead)
     ts_cat = pd.Categorical(aligned["_ts"])
@@ -532,17 +561,20 @@ def iter_factor_panel_chunks(
         raise ValueError("End precedes start")
     step = max(1, int(chunk_days))
     cursor = start
+    is_first = True
     while cursor <= end:
         chunk_end = min(end, cursor + timedelta(days=step - 1))
+        is_last = chunk_end >= end
         chunk_settings = dict(settings, start_date=cursor.isoformat(), end_date=chunk_end.isoformat())
         try:
             yield load_factor_panel(
                 chunk_settings,
                 data,
-                warmup_bars=warmup_bars,
-                future_bars=future_bars,
+                warmup_bars=warmup_bars if is_first else 0,
+                future_bars=future_bars if is_last else 0,
                 catalog=catalog,
             )
+            is_first = False
         except ValueError as exc:
             if "No market" not in str(exc):
                 raise

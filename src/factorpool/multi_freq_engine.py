@@ -1,50 +1,29 @@
-"""Unified multi-frequency Indicator execution and simulation engine for FactorPool.
+"""Downstream portfolio simulation consuming decoupled FactorResult from factor_engine.
 
-Implements:
-- Direct base-frequency execution (1d, 1m, 5m, ...)
-- Single-consolidator, multi-consolidator, and custom consolidator execution
-  registered via indicator.register_consolidator(consolidator, handler)
-- Strict separation between indicator readiness (is_ready) and publication event
-  (update() returning False skips publication without resetting is_ready)
-- Unified time semantics:
-  * delay in base `frequency` bar units along the trading calendar (0, 1, N;
-    delay=0 never captures pre-signal returns; 11:30 + delay=1 -> 13:01)
-  * decay counted strictly by valid factor publication events
-  * unlimited intraday publications; hold prior portfolio when no new signal
-- BRAIN portfolio construction (pasteurization, neutralization, L1 scale, truncation)
-- Existing FactorPool evaluation metrics (Sharpe, Fitness, IC, ICIR, Turnover, Drawdown)
+Factor computation (Data -> Consolidator -> PythonIndicator -> C++20 Native Ops)
+lives cleanly in ``factorpool.factor_engine``. This module only performs optional
+downstream portfolio construction (pasteurization, neutralization, L1 scale,
+truncation, delay/decay scheduling) and standard FactorPool evaluation metrics.
 """
 
 from __future__ import annotations
 
 from collections import deque
-from dataclasses import dataclass
-from datetime import datetime
 import math
 from typing import Any, Callable
 
 import numpy as np
 import pandas as pd
 
-from .consolidator import BaseConsolidator
+from .consolidators import BaseConsolidator
 from .data.catalog import DataCatalog
 from .data.factor_bridge import FactorPanel, load_factor_panel
-
-
-@dataclass
-class FrameInput:
-    """Cross-sectional bar input passed to PythonIndicator.update(input)."""
-
-    time: datetime
-    end_time: datetime
-    symbols: list[str]
-    _fields: dict[str, np.ndarray]
-
-    def __getattr__(self, name: str) -> Any:
-        fields = self.__dict__.get("_fields")
-        if fields is not None and name in fields:
-            return fields[name]
-        raise AttributeError(f"FrameInput has no field '{name}' (available: {sorted(fields or {})})")
+from .factor_engine import (
+    FactorResult,
+    FrameInput,
+    compute_factor_on_panel,
+    compute_warmup_bars,
+)
 
 
 def _build_portfolio_weights(
@@ -109,144 +88,22 @@ def _spearman_ic(x: np.ndarray, y: np.ndarray, min_pairs: int = 3) -> float:
     return float(np.dot(dx, dy) / denom)
 
 
-def _infer_warmup_bars(indicator: Any, consolidators: list[tuple[BaseConsolidator, Callable]]) -> int:
-    raw_period = getattr(indicator, "warm_up_period", None)
-    if raw_period is None or int(raw_period) <= 0:
-        raw_period = getattr(indicator, "period", 1)
-    try:
-        base_warmup = max(1, int(raw_period))
-    except (TypeError, ValueError):
-        base_warmup = 1
-
-    if not consolidators:
-        return base_warmup
-
-    # Scale warmup by largest consolidator multiplier so consolidated bars have enough history
-    max_mult = 1
-    for cons, _ in consolidators:
-        p = cons.period
-        if isinstance(p, str):
-            tok = p.lower()
-            if tok in ("1d", "daily", "day"):
-                max_mult = max(max_mult, 240)
-            elif tok in ("1w", "weekly", "week"):
-                max_mult = max(max_mult, 5)
-            elif tok in ("1m_cal", "1mo", "monthly", "month"):
-                max_mult = max(max_mult, 22)
-        elif hasattr(p, "total_seconds"):
-            mins = max(1, int(p.total_seconds() // 60))
-            max_mult = max(max_mult, mins)
-    return base_warmup * max_mult
-
-
-def _extract_indicator_vector(value: Any, n_symbols: int) -> np.ndarray:
-    if value is None:
-        return np.full(n_symbols, np.nan, dtype=np.float64)
-    arr = np.asarray(value, dtype=np.float64)
-    if arr.ndim == 0:
-        return np.full(n_symbols, float(arr), dtype=np.float64)
-    if arr.shape == (n_symbols,):
-        return arr.copy()
-    raise ValueError(f"Indicator.value must be scalar or shape ({n_symbols},), got {arr.shape}")
+def _infer_warmup_bars(
+    indicator: Any,
+    consolidators: list[tuple[BaseConsolidator, Callable]],
+    *,
+    base_frequency: str = "1d",
+) -> int:
+    return compute_warmup_bars(indicator, consolidators, base_frequency=base_frequency)
 
 
 def execute_indicator_on_panel(
     indicator: Any,
     panel: FactorPanel,
 ) -> tuple[np.ndarray, np.ndarray, int]:
-    """Run PythonIndicator (with or without registered Consolidators) over a FactorPanel.
-
-    Returns:
-      published_factors: float64 array (T, N) with NaN on bars where no factor was published
-      published_mask:    bool array (T,) True on base bars where indicator published a factor
-      warmup_completed_bar: first base bar index where indicator became ready (-1 if never)
-    """
-    n_t = panel.n_times
-    n_s = panel.n_symbols
-    published_factors = np.full((n_t, n_s), np.nan, dtype=np.float64)
-    published_mask = np.zeros(n_t, dtype=bool)
-    warmup_completed_bar = -1
-
-    # Reset operator runtime and readiness state
-    if hasattr(indicator, "_reset_runtime"):
-        indicator._reset_runtime()
-
-    consolidators: list[tuple[BaseConsolidator, Callable]] = list(
-        getattr(indicator, "_registered_consolidators", [])
-    )
-
-    def _invoke_handler(handler: Callable, frame_input: FrameInput, base_t_idx: int) -> None:
-        nonlocal warmup_completed_bar
-        if hasattr(indicator, "_begin_step"):
-            indicator._begin_step()
-        indicator._samples = getattr(indicator, "_samples", 0) + 1
-
-        # Determine sticky readiness based on declared warm_up_period / period
-        req_warmup = getattr(indicator, "_declared_warmup", None)
-        if req_warmup is None:
-            raw_p = getattr(indicator, "warm_up_period", None) or getattr(indicator, "period", 1)
-            try:
-                req_warmup = max(1, int(raw_p))
-            except (TypeError, ValueError):
-                req_warmup = 1
-        if indicator._samples >= req_warmup and not getattr(indicator, "_ready", False):
-            indicator._ready = True
-            if warmup_completed_bar < 0:
-                warmup_completed_bar = base_t_idx
-
-        result = handler(frame_input)
-        if result is not None and type(result) is not bool:
-            raise TypeError("PythonIndicator handler must return bool or None")
-
-        # CRITICAL semantics (Section 5.5):
-        # - If handler returns True: indicator is ready AND publishes current value.
-        # - If handler returns False: do NOT publish, and NEVER reset an already True _ready!
-        # - If handler returns None: publish iff indicator.is_ready is True.
-        if result is True:
-            if not getattr(indicator, "_ready", False):
-                indicator._ready = True
-                if warmup_completed_bar < 0:
-                    warmup_completed_bar = base_t_idx
-            should_publish = True
-        elif result is False:
-            should_publish = False
-        else:
-            should_publish = bool(getattr(indicator, "_ready", False))
-
-        if should_publish:
-            vec = _extract_indicator_vector(getattr(indicator, "value", None), n_s)
-            if np.isfinite(vec).any():
-                published_factors[base_t_idx] = vec
-                published_mask[base_t_idx] = True
-
-    if not consolidators:
-        # Direct execution on base frequency bars
-        pd_ts = pd.to_datetime(panel.timestamps)
-        for t_idx in range(n_t):
-            dt = pd_ts[t_idx].to_pydatetime()
-            row_fields = {alias: arr[t_idx] for alias, arr in panel.fields.items()}
-            frame = FrameInput(time=dt, end_time=dt, symbols=panel.symbols, _fields=row_fields)
-            _invoke_handler(indicator.update, frame, t_idx)
-        return published_factors, published_mask, warmup_completed_bar
-
-    # Multi-consolidator (including single consolidator) synchronized schedule:
-    # Pre-consolidate each registered consolidator over the panel in vectorized batch form,
-    # then dispatch events in strict chronological order of base bar index (no lookahead).
-    events_by_base_idx: dict[int, list[tuple[Callable, FrameInput]]] = {}
-    for cons, handler in consolidators:
-        cons_panel, end_indices = cons.consolidate_panel(panel)
-        cons_ts = pd.to_datetime(cons_panel.timestamps)
-        for c_idx, base_t_idx in enumerate(end_indices.tolist()):
-            dt = cons_ts[c_idx].to_pydatetime()
-            row_fields = {alias: arr[c_idx] for alias, arr in cons_panel.fields.items()}
-            frame = FrameInput(time=dt, end_time=dt, symbols=cons_panel.symbols, _fields=row_fields)
-            events_by_base_idx.setdefault(int(base_t_idx), []).append((handler, frame))
-
-    for base_t_idx in sorted(events_by_base_idx.keys()):
-        for handler, frame in events_by_base_idx[base_t_idx]:
-            _invoke_handler(handler, frame, base_t_idx)
-
-    return published_factors, published_mask, warmup_completed_bar
+    """Delegate indicator execution to the decoupled C++20 FactorComputeEngine."""
+    result = compute_factor_on_panel(indicator, panel)
+    return result.values, result.published_mask, result.warmup_completed_bar
 
 
 def simulate_panel(
@@ -258,8 +115,9 @@ def simulate_panel(
     effective_cfg: dict[str, Any] | None = None,
     config_sources: dict[str, Any] | None = None,
     overridden_fields: list[str] | None = None,
+    factor_result: FactorResult | None = None,
 ) -> dict[str, Any]:
-    """Execute indicator on panel and simulate portfolio with unified delay/decay semantics."""
+    """Consume FactorResult from factor_engine and simulate portfolio with unified delay/decay."""
     analysis = analysis or {}
     delay = int(settings.get("delay", 1))
     decay = int(settings.get("decay", 0))
@@ -269,14 +127,19 @@ def simulate_panel(
     annual_days = int(analysis.get("annual_days", 252))
     min_ic_pairs = int(analysis.get("min_ic_pairs", 3))
 
-    published_factors, published_mask, warmup_bar = execute_indicator_on_panel(indicator, panel)
+    fres = factor_result if factor_result is not None else compute_factor_on_panel(indicator, panel)
+    published_factors = fres.values
+    published_mask = fres.published_mask
+    warmup_bar = fres.warmup_completed_bar
 
     n_t = panel.n_times
     n_s = panel.n_symbols
     close = panel.fields.get("close")
     if close is None:
-        # Fall back to first available field for valuation if close wasn't explicitly mapped
-        close = next(iter(panel.fields.values()))
+        raise ValueError(
+            "Portfolio simulation requires an explicit 'close' price field in FactorPanel. "
+            "For pure factor computation without price/returns, call factorpool.compute_factor()."
+        )
 
     # Bar-to-bar forward returns: fwd_ret[t] = close[t+1] / close[t] - 1
     fwd_ret = np.full((n_t, n_s), np.nan, dtype=np.float64)
@@ -285,13 +148,6 @@ def simulate_panel(
             fwd_ret[:-1] = close[1:] / close[:-1] - 1.0
         fwd_ret[~np.isfinite(fwd_ret)] = np.nan
 
-    # Unified delay & decay scheduling:
-    # 1. Decay advances ONLY on valid factor publication events.
-    # 2. Signal published at t_sig becomes effective at t_eff = t_sig + delay (base frequency bars).
-    # 3. On bars with no newly effective signal, prior portfolio weights are held continuously.
-    # 4. Position effective at t_eff earns fwd_ret[t_eff] = close[t_eff+1]/close[t_eff] - 1.
-    #    For delay=0: signal published at t_sig close enters at t_sig close -> earns (t_sig -> t_sig+1),
-    #    NEVER capturing (t_sig-1 -> t_sig)!
     decay_window = deque(maxlen=decay + 1)
     scheduled_weights: dict[int, np.ndarray] = {}
     publication_count = 0
@@ -300,8 +156,6 @@ def simulate_panel(
         if not published_mask[t_sig]:
             continue
         if not panel.signal_mask[t_sig]:
-            # Still feed warmup publications into decay buffer? Only valid in-window or post-warmup
-            # Feeding post-warmup publications keeps rolling decay continuous at start_date
             decay_window.append(published_factors[t_sig])
             continue
 
@@ -330,7 +184,6 @@ def simulate_panel(
             )
             scheduled_weights[t_eff] = w
 
-    # Run mark-to-market bar-by-bar portfolio valuation over the signal window
     current_w = np.zeros(n_s, dtype=np.float64)
     bar_returns: list[float] = []
     bar_turnovers: list[float] = []
@@ -365,7 +218,6 @@ def simulate_panel(
             if np.isfinite(ic):
                 ic_values.append(ic)
 
-    # Aggregate intraday bar returns to daily returns for standard annualization
     ret_df = pd.DataFrame({
         "date": bar_dates,
         "ret": bar_returns,
@@ -413,7 +265,9 @@ def simulate_panel(
             "publication_count": publication_count,
             "rebalance_count": rebalance_count,
             "warmup_completed_bar": warmup_bar,
-            "consolidator_count": len(getattr(indicator, "_registered_consolidators", [])),
+            "consolidator_count": fres.consolidator_count,
+            "native_stats": fres.native_stats,
+            "timings": fres.timings,
             "effective_config": effective_cfg,
             "config_sources": config_sources,
             "overridden_fields": overridden_fields or [],
@@ -452,15 +306,20 @@ def run_unified_simulation(
     catalog: DataCatalog | None = None,
     panel: FactorPanel | None = None,
 ) -> dict[str, Any]:
-    """Instantiate indicator, load required FactorPanel with auto-warmup, and simulate."""
+    """Instantiate indicator, compute warmup accurately for base frequency, and simulate."""
     indicator = indicator_cls(**dict(parsed.get("factor_params") or {}))
-    consolidators = list(getattr(indicator, "_registered_consolidators", []))
     settings = parsed["settings"]
     data = parsed["data"]
     delay = int(settings.get("delay", 1))
+    base_freq = str(settings.get("frequency") or data.get("frequency") or "1d")
+    market = data.get("market") or settings.get("market") or settings.get("region")
 
     if panel is None:
-        warmup_bars = _infer_warmup_bars(indicator, consolidators)
+        warmup_bars = compute_warmup_bars(
+            indicator,
+            base_frequency=base_freq,
+            session_profile=market,
+        )
         panel = load_factor_panel(
             settings,
             data,
@@ -478,3 +337,11 @@ def run_unified_simulation(
         config_sources=parsed.get("config_sources"),
         overridden_fields=parsed.get("overridden_fields"),
     )
+
+
+__all__ = [
+    "FrameInput",
+    "execute_indicator_on_panel",
+    "run_unified_simulation",
+    "simulate_panel",
+]
