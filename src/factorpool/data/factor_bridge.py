@@ -254,6 +254,21 @@ def _merge_secondary_dataset(
         work["_disclosed_ts"] = pd.to_datetime(work[sec_meta.disclosed_column], errors="coerce")
         work["_report_ts"] = pd.to_datetime(work[sec_meta.report_period_column], errors="coerce")
         work = work.dropna(subset=["_disclosed_ts", "_report_ts"])
+        if primary_freq != "1d" and not work.empty:
+            prof = session_profile or get_market_session_profile(None)
+            avail_t = availability_time or prof.daily_close_time
+            if isinstance(avail_t, str):
+                parts = [int(x) for x in avail_t.strip().split(":")]
+                delta = pd.Timedelta(
+                    hours=parts[0],
+                    minutes=parts[1] if len(parts) > 1 else 0,
+                    seconds=parts[2] if len(parts) > 2 else 0,
+                )
+            else:
+                delta = pd.Timedelta(hours=avail_t.hour, minutes=avail_t.minute, seconds=avail_t.second)
+            date_only = work["_disclosed_ts"] == work["_disclosed_ts"].dt.normalize()
+            if date_only.any():
+                work.loc[date_only, "_disclosed_ts"] = work.loc[date_only, "_disclosed_ts"] + delta
         if has_inst:
             work["_inst_str"] = work[sec_meta.instrument_column].astype(str)
             sort_cols = ["_inst_str", "_disclosed_ts", "_report_ts"]

@@ -16,6 +16,7 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 import math
+from pathlib import Path
 import time
 from typing import Any, Callable, Iterable, Iterator, Literal, Sequence
 
@@ -76,6 +77,8 @@ class FactorResult:
     publication_conflict_policy: str = "last_wins"
     native_stats: dict[str, int] = field(default_factory=dict)
     timings: dict[str, float] = field(default_factory=dict)
+    output_parquet_path: str | None = None
+    written_rows: int = 0
 
     @property
     def n_times(self) -> int:
@@ -435,24 +438,113 @@ class FactorComputeEngine:
         start_date: str = "",
         end_date: str = "",
         keep_warmup_rows: bool = True,
+        output_parquet_path: str | Path | None = None,
+        collect_in_memory: bool = True,
+        parquet_compression: str = "snappy",
+        parquet_published_only: bool = True,
+        on_chunk_output: Callable[[FactorPanel, np.ndarray, np.ndarray, np.ndarray, np.ndarray], None] | None = None,
     ) -> FactorResult:
-        """Execute indicator across a stream of non-overlapping FactorPanel chunks.
+        """Execute streaming chunked factor computation with full cross-chunk carryover.
 
-        Carries consolidator incomplete windows, C++20 native operator ring buffers,
-        symbol-axis mappings, and indicator state seamlessly across chunk boundaries.
-        Input panel chunks are released immediately after processing so peak memory
-        stays bounded even on multi-year 1-minute histories.
+        When ``output_parquet_path`` is provided, each chunk's output rows are
+        streamed directly to disk via ``pyarrow.parquet.ParquetWriter``.
+        Setting ``collect_in_memory=False`` avoids accumulating historical
+        matrices and masks in RAM, keeping peak memory O(chunk_size * N_symbols).
         """
         t_total_start = time.perf_counter()
         ind = self.indicator
         if hasattr(ind, "_reset_runtime"):
             ind._reset_runtime()
 
+        parquet_schema = None
+        writer = None
+        final_parquet_path: Path | None = None
+        tmp_parquet_path: Path | None = None
+        written_rows = 0
+
+        if output_parquet_path is not None:
+            import pyarrow as pa
+            import pyarrow.parquet as pq
+
+            final_parquet_path = Path(output_parquet_path)
+            final_parquet_path.parent.mkdir(parents=True, exist_ok=True)
+            tmp_parquet_path = final_parquet_path.with_suffix(final_parquet_path.suffix + ".tmp")
+            parquet_schema = pa.schema([
+                ("timestamp", pa.timestamp("ns")),
+                ("symbol", pa.string()),
+                ("value", pa.float64()),
+                ("is_valid", pa.bool_()),
+                ("is_published", pa.bool_()),
+                ("is_ready", pa.bool_()),
+                ("in_signal_window", pa.bool_()),
+            ])
+            writer = pq.ParquetWriter(
+                str(tmp_parquet_path),
+                parquet_schema,
+                compression=parquet_compression,
+            )
+
+        def _write_chunk_parquet(
+            chunk_panel: FactorPanel,
+            keep_mask: np.ndarray,
+            vals: np.ndarray,
+            pub_m: np.ndarray,
+            valid_m: np.ndarray,
+            ready_m: np.ndarray,
+        ) -> int:
+            if writer is None:
+                return 0
+            import pyarrow as pa
+
+            row_mask = (keep_mask & pub_m) if parquet_published_only else keep_mask
+            if not row_mask.any():
+                return 0
+            sel_ts = chunk_panel.timestamps[row_mask].astype("datetime64[ns]", copy=False)
+            sel_vals = vals[row_mask]
+            sel_valid = valid_m[row_mask]
+            sel_pub = pub_m[row_mask]
+            sel_ready = ready_m[row_mask]
+            sel_sig = chunk_panel.signal_mask[row_mask]
+            n_t_sel, n_s_sel = sel_vals.shape
+            if n_t_sel == 0 or n_s_sel == 0:
+                return 0
+            ts_rep = np.repeat(sel_ts, n_s_sel)
+            sym_arr = np.asarray(chunk_panel.symbols, dtype=object)
+            sym_rep = np.tile(sym_arr, n_t_sel)
+            table = pa.table(
+                {
+                    "timestamp": pa.array(ts_rep, type=pa.timestamp("ns")),
+                    "symbol": pa.array(sym_rep, type=pa.string()),
+                    "value": pa.array(sel_vals.reshape(-1), type=pa.float64()),
+                    "is_valid": pa.array(sel_valid.reshape(-1), type=pa.bool_()),
+                    "is_published": pa.array(np.repeat(sel_pub, n_s_sel), type=pa.bool_()),
+                    "is_ready": pa.array(np.repeat(sel_ready, n_s_sel), type=pa.bool_()),
+                    "in_signal_window": pa.array(np.repeat(sel_sig, n_s_sel), type=pa.bool_()),
+                },
+                schema=parquet_schema,
+            )
+            writer.write_table(table)
+            return int(n_t_sel * n_s_sel)
+
+        def _close_writer(success: bool) -> None:
+            nonlocal writer
+            if writer is not None:
+                try:
+                    writer.close()
+                finally:
+                    writer = None
+            if tmp_parquet_path is not None and final_parquet_path is not None:
+                if success and tmp_parquet_path.exists():
+                    tmp_parquet_path.replace(final_parquet_path)
+                elif not success and tmp_parquet_path.exists():
+                    tmp_parquet_path.unlink(missing_ok=True)
+
         # Peek one chunk ahead so we know `is_final_chunk` without materializing all chunks
         it = iter(chunks)
         try:
             current = next(it)
         except StopIteration:
+            _close_writer(success=True)
             return FactorResult(
                 timestamps=np.array([], dtype="datetime64[ns]"),
                 dates=[],
@@ -472,6 +564,8 @@ class FactorComputeEngine:
                 publication_conflict_policy=self.publication_conflict,
                 native_stats=dict(getattr(ind, "native_stats", {})),
                 timings={"consolidate_s": 0.0, "compute_s": 0.0, "output_s": 0.0, "total_s": 0.0},
+                output_parquet_path=str(final_parquet_path) if final_parquet_path is not None else None,
+                written_rows=0,
             )
 
         out_ts_parts: list[np.ndarray] = []
@@ -489,60 +583,78 @@ class FactorComputeEngine:
         warmup_completed_bar = -1
         total_cons_s = 0.0
         total_comp_s = 0.0
+        total_out_s = 0.0
         chunk_count = 0
+        pub_in_signal_count = 0
         frequency = current.frequency
         first_start = start_date or current.start_date
         last_end = end_date or current.end_date
 
-        while True:
-            try:
-                nxt = next(it)
-                is_final = False
-            except StopIteration:
-                nxt = None
-                is_final = True
+        try:
+            while True:
+                try:
+                    nxt = next(it)
+                    is_final = False
+                except StopIteration:
+                    nxt = None
+                    is_final = True
 
-            chunk_count += 1
-            last_end = end_date or current.end_date
-            for sym in current.symbols:
-                if sym not in union_symbols_set:
-                    union_symbols_set.add(sym)
-                    union_symbols_list.append(sym)
+                chunk_count += 1
+                last_end = end_date or current.end_date
+                for sym in current.symbols:
+                    if sym not in union_symbols_set:
+                        union_symbols_set.add(sym)
+                        union_symbols_list.append(sym)
 
-            vals, pub_m, valid_m, ready_m, warmup_completed_bar, c_s, k_s = self._run_chunk(
-                current,
-                is_final_chunk=is_final,
-                global_offset=global_offset,
-                warmup_completed_bar=warmup_completed_bar,
-            )
-            total_cons_s += c_s
-            total_comp_s += k_s
+                vals, pub_m, valid_m, ready_m, warmup_completed_bar, c_s, k_s = self._run_chunk(
+                    current,
+                    is_final_chunk=is_final,
+                    global_offset=global_offset,
+                    warmup_completed_bar=warmup_completed_bar,
+                )
+                total_cons_s += c_s
+                total_comp_s += k_s
 
-            if keep_warmup_rows:
-                keep_mask = np.ones(current.n_times, dtype=bool)
-            else:
-                keep_mask = current.signal_mask
+                if keep_warmup_rows:
+                    keep_mask = np.ones(current.n_times, dtype=bool)
+                else:
+                    keep_mask = current.signal_mask
 
-            if keep_mask.any():
-                out_ts_parts.append(current.timestamps[keep_mask])
-                out_dates.extend(d for d, km in zip(current.dates, keep_mask) if km)
-                out_vals_parts.append(vals[keep_mask])
-                out_pub_parts.append(pub_m[keep_mask])
-                out_valid_parts.append(valid_m[keep_mask])
-                out_ready_parts.append(ready_m[keep_mask])
-                out_sig_parts.append(current.signal_mask[keep_mask])
-                chunk_symbol_lists.append(current.symbols)
+                pub_in_signal_count += int((pub_m & current.signal_mask).sum())
 
-            global_offset += current.n_times
-            if nxt is None:
-                break
-            current = nxt
+                t_chunk_out = time.perf_counter()
+                if on_chunk_output is not None and keep_mask.any():
+                    on_chunk_output(current, vals[keep_mask], pub_m[keep_mask], valid_m[keep_mask], ready_m[keep_mask])
+                if writer is not None and keep_mask.any():
+                    written_rows += _write_chunk_parquet(current, keep_mask, vals, pub_m, valid_m, ready_m)
+                total_out_s += time.perf_counter() - t_chunk_out
+
+                if collect_in_memory and keep_mask.any():
+                    out_ts_parts.append(current.timestamps[keep_mask])
+                    out_dates.extend(d for d, km in zip(current.dates, keep_mask) if km)
+                    out_vals_parts.append(vals[keep_mask])
+                    out_pub_parts.append(pub_m[keep_mask])
+                    out_valid_parts.append(valid_m[keep_mask])
+                    out_ready_parts.append(ready_m[keep_mask])
+                    out_sig_parts.append(current.signal_mask[keep_mask])
+                    chunk_symbol_lists.append(current.symbols)
+
+                global_offset += current.n_times
+                # Release chunk buffers immediately so streaming memory stays bounded
+                del vals, pub_m, valid_m, ready_m
+                if nxt is None:
+                    break
+                current = nxt
+        except Exception:
+            _close_writer(success=False)
+            raise
 
         t_out_start = time.perf_counter()
+        _close_writer(success=True)
         final_symbols = tuple(union_symbols_list)
         n_s_total = len(final_symbols)
 
-        if not out_ts_parts:
+        if (not collect_in_memory) or (not out_ts_parts):
             all_ts = np.array([], dtype="datetime64[ns]")
             all_vals = np.empty((0, n_s_total), dtype=np.float64)
             all_pub = np.zeros(0, dtype=bool)
@@ -572,10 +684,9 @@ class FactorComputeEngine:
                     all_valid[row_cursor : row_cursor + rows, col_idx] = valid_p
                     row_cursor += rows
 
-        t_out_s = time.perf_counter() - t_out_start
+        total_out_s += time.perf_counter() - t_out_start
         t_total_s = time.perf_counter() - t_total_start
 
-        pub_in_signal = int((all_pub & all_sig).sum())
         return FactorResult(
             timestamps=all_ts,
             dates=out_dates,
@@ -586,7 +697,7 @@ class FactorComputeEngine:
             ready_mask=all_ready,
             signal_mask=all_sig,
             warmup_completed_bar=warmup_completed_bar,
-            publication_count=pub_in_signal,
+            publication_count=pub_in_signal_count,
             frequency=frequency,
             start_date=first_start,
             end_date=last_end,
@@ -597,9 +708,11 @@ class FactorComputeEngine:
             timings={
                 "consolidate_s": total_cons_s,
                 "compute_s": total_comp_s,
-                "output_s": t_out_s,
+                "output_s": total_out_s,
                 "total_s": t_total_s,
             },
+            output_parquet_path=str(final_parquet_path) if final_parquet_path is not None else None,
+            written_rows=written_rows,
         )
 
 
@@ -622,6 +735,11 @@ def compute_factor_streaming(
     end_date: str = "",
     keep_warmup_rows: bool = True,
     publication_conflict: PublicationConflictPolicy = "last_wins",
+    output_parquet_path: str | Path | None = None,
+    collect_in_memory: bool = True,
+    parquet_compression: str = "snappy",
+    parquet_published_only: bool = True,
+    on_chunk_output: Callable[[FactorPanel, np.ndarray, np.ndarray, np.ndarray, np.ndarray], None] | None = None,
 ) -> FactorResult:
     """Compute factor values over a stream of FactorPanel chunks with full state carryover."""
     engine = FactorComputeEngine(indicator, publication_conflict=publication_conflict)
@@ -630,6 +748,11 @@ def compute_factor_streaming(
         start_date=start_date,
         end_date=end_date,
         keep_warmup_rows=keep_warmup_rows,
+        output_parquet_path=output_parquet_path,
+        collect_in_memory=collect_in_memory,
+        parquet_compression=parquet_compression,
+        parquet_published_only=parquet_published_only,
+        on_chunk_output=on_chunk_output,
     )
 
 
@@ -644,6 +767,10 @@ def compute_factor(
     chunk_days: int | None = None,
     keep_warmup_rows: bool = True,
     publication_conflict: PublicationConflictPolicy = "last_wins",
+    output_parquet_path: str | Path | None = None,
+    collect_in_memory: bool = True,
+    parquet_compression: str = "snappy",
+    parquet_published_only: bool = True,
 ) -> FactorResult:
     """High-level decoupled entry point to compute a factor from DataCatalog/Parquet/Panel.
 
@@ -656,6 +783,19 @@ def compute_factor(
         else indicator_or_cls
     )
     if panel is not None:
+        if output_parquet_path is not None or not collect_in_memory:
+            return compute_factor_streaming(
+                indicator,
+                [panel],
+                start_date=panel.start_date,
+                end_date=panel.end_date,
+                keep_warmup_rows=keep_warmup_rows,
+                publication_conflict=publication_conflict,
+                output_parquet_path=output_parquet_path,
+                collect_in_memory=collect_in_memory,
+                parquet_compression=parquet_compression,
+                parquet_published_only=parquet_published_only,
+            )
         return compute_factor_on_panel(indicator, panel, publication_conflict=publication_conflict)
 
     base_freq = str(settings.get("frequency") or data.get("frequency") or "1d")
@@ -681,6 +821,10 @@ def compute_factor(
             end_date=str(settings.get("end_date") or data.get("factor_end") or ""),
             keep_warmup_rows=keep_warmup_rows,
             publication_conflict=publication_conflict,
+            output_parquet_path=output_parquet_path,
+            collect_in_memory=collect_in_memory,
+            parquet_compression=parquet_compression,
+            parquet_published_only=parquet_published_only,
         )
 
     loaded = load_factor_panel(
@@ -690,6 +834,19 @@ def compute_factor(
         future_bars=0,
         catalog=catalog,
     )
+    if output_parquet_path is not None or not collect_in_memory:
+        return compute_factor_streaming(
+            indicator,
+            [loaded],
+            start_date=loaded.start_date,
+            end_date=loaded.end_date,
+            keep_warmup_rows=keep_warmup_rows,
+            publication_conflict=publication_conflict,
+            output_parquet_path=output_parquet_path,
+            collect_in_memory=collect_in_memory,
+            parquet_compression=parquet_compression,
+            parquet_published_only=parquet_published_only,
+        )
     return compute_factor_on_panel(indicator, loaded, publication_conflict=publication_conflict)
 
 
