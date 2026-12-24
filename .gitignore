@@ -3,6 +3,8 @@
 .env
 __pycache__/
 *.pyc
+*.so
+*.pyd
 .pytest_cache/
 *.egg-info/
 backend/target/

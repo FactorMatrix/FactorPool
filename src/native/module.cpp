@@ -3,6 +3,8 @@
 #include "parallel.hpp"
 #include "alpha_targets.hpp"
 #include "series_transforms.hpp"
+#include "unified_ops.hpp"
+
 static PyObject* compute_threads(PyObject*, PyObject*) {
   try { return PyLong_FromSize_t(fp::compute_threads()); }
   catch (const std::exception& error) {
@@ -10,6 +12,7 @@ static PyObject* compute_threads(PyObject*, PyObject*) {
     return nullptr;
   }
 }
+
 static PyMethodDef methods[] = {
     {"prefix_ic_sum", prefix_ic_sum, METH_VARARGS,
      "Native running finite IC sum; missing observations keep their publication gaps."},
@@ -41,7 +44,22 @@ static PyMethodDef methods[] = {
      "Compound complete non-overlapping interval returns."},
     {"ic_decay", ic_decay, METH_VARARGS,
      "Fixed-signal forward prediction decay."},
+    {"op_context_create", op_context_create, METH_VARARGS,
+     "Create a unified C++20 native operator context (reusing BrainTemporal, BrainCross, and O(1) ring-buffer kernels)."},
+    {"op_context_set_symbols", op_context_set_symbols, METH_VARARGS,
+     "Configure or dynamically remap the active symbol axis on an operator context without losing history."},
+    {"op_context_reset", op_context_reset, METH_VARARGS,
+     "Reset all stateful operator history and counters on an operator context."},
+    {"op_context_call_ts", op_context_call_ts, METH_VARARGS,
+     "Execute a temporal (ts) operator in C++20 with per-(scope, call_idx) isolated ring-buffer state."},
+    {"op_context_call_cs", op_context_call_cs, METH_VARARGS,
+     "Execute a cross-sectional / group / vector / transform operator in C++20 over contiguous float64 buffers."},
+    {"op_context_call_elem", op_context_call_elem, METH_VARARGS,
+     "Execute an elementwise arithmetic or logical operator in C++20 over contiguous float64 buffers."},
+    {"op_context_stats", op_context_stats, METH_VARARGS,
+     "Return native C++ operator execution counters (ts_calls, cs_calls, elem_calls, total_calls, symbol_count)."},
     {nullptr, nullptr, 0, nullptr}};
+
 static PyModuleDef module = {PyModuleDef_HEAD_INIT,
                              "_factorpool_native",
                              nullptr,
@@ -51,4 +69,5 @@ static PyModuleDef module = {PyModuleDef_HEAD_INIT,
                              nullptr,
                              nullptr,
                              nullptr};
+
 PyMODINIT_FUNC PyInit__factorpool_native() { return PyModule_Create(&module); }
