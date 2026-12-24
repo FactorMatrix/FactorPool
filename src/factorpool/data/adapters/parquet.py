@@ -457,7 +457,7 @@ class ParquetDataAdapter:
     ) -> tuple[ds.Scanner, list[str] | None, str | None]:
         schema = entry.arrow_dataset.schema
         proj_cols = [c for c in columns if c in schema.names] if columns else None
-        date_filter_col = dataset.date_column if (dataset.has_time_axis and not dataset.is_financial) else None
+        date_filter_col = (dataset.date_column or dataset.time_column) if (dataset.has_time_axis and not dataset.is_financial) else None
         filter_expr = build_arrow_filter_expression(
             schema,
             instrument_col=dataset.instrument_column,

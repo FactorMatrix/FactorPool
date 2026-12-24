@@ -29,7 +29,6 @@ RUN --mount=type=cache,target=/root/.cache/pip python3 -m pip install --index-ur
 COPY --from=native-build /build/shared/native/abi/ /opt/factorpool/shared-build/native/abi/
 COPY --from=native-build /build/shared/language/python/binding/_native_rows.abi3.so /opt/factorpool/shared-build/language/python/binding/
 COPY --from=native-build /build/research/_factorpool_native.so /opt/factorpool/native/
-COPY --from=native-build /build/research/_factorpool_operators.so /opt/factorpool/native/
 COPY --from=native-build /build/research/market/_factorpool_market.so /opt/factorpool/native/
 COPY src/native/NUMPY-LICENSE /opt/factorpool/NUMPY-LICENSE
 COPY shared/factortrader/engine-sdk/language/python /opt/factorpool/shared-python

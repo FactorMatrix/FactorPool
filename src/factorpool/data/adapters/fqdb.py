@@ -90,16 +90,26 @@ class FqdbLocalCatalogAdapter:
         root_index = _load_json(index_path)
         datasets: list[str] = []
         raw_datasets = root_index.get("datasets")
+        def _norm_ds(raw: str) -> str:
+            s = raw.strip("/")
+            if s.endswith("/index.json"):
+                s = s[: -len("/index.json")]
+            return s.strip("/")
+
         if isinstance(raw_datasets, list):
             for entry in raw_datasets:
                 if isinstance(entry, str):
-                    datasets.append(entry.strip("/"))
+                    cleaned = _norm_ds(entry)
+                    if cleaned:
+                        datasets.append(cleaned)
                 elif isinstance(entry, dict):
                     ds_id = entry.get("dataset") or entry.get("dataset_id") or entry.get("path")
                     if ds_id:
-                        datasets.append(str(ds_id).strip("/"))
+                        cleaned = _norm_ds(str(ds_id))
+                        if cleaned:
+                            datasets.append(cleaned)
         elif isinstance(raw_datasets, dict):
-            datasets.extend(str(k).strip("/") for k in raw_datasets.keys())
+            datasets.extend(_norm_ds(str(k)) for k in raw_datasets.keys() if _norm_ds(str(k)))
         if not datasets:
             for sub_index in self.catalog_root.rglob("index.json"):
                 if sub_index == index_path:
@@ -399,7 +409,7 @@ class FqdbLocalCatalogAdapter:
             empty_cols = list(columns) if columns else [f.name for f in dataset.fields]
             return pd.DataFrame(columns=empty_cols)
 
-        date_filter_col = dataset.date_column if (dataset.has_time_axis and not dataset.is_financial) else None
+        date_filter_col = (dataset.date_column or dataset.time_column) if (dataset.has_time_axis and not dataset.is_financial) else None
         try:
             arrow_ds = ds.dataset([str(p) for p in files], format="parquet")
             schema = arrow_ds.schema
@@ -450,7 +460,7 @@ class FqdbLocalCatalogAdapter:
         files = self._select_period_files(dataset, start_date=start_date, end_date=end_date)
         if not files:
             return
-        date_filter_col = dataset.date_column if (dataset.has_time_axis and not dataset.is_financial) else None
+        date_filter_col = (dataset.date_column or dataset.time_column) if (dataset.has_time_axis and not dataset.is_financial) else None
         try:
             arrow_ds = ds.dataset([str(p) for p in files], format="parquet")
             schema = arrow_ds.schema
