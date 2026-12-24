@@ -12,8 +12,8 @@ import pandas as pd
 from factorpool.compute import ComputeEngine, ComputeFieldSpec, ComputeRequest
 from factorpool.data import DataCatalog, load_factor_market
 from factorpool.data_client.generated import data_pb2 as pb
-from services.data_service.fqdb_handler import FqdbServiceHandler
-from services.data_service.importers.fqdb import iter_fqdb_blocks, scan_fqdb_daily
+from services.data_service.data_handler import DataServiceHandler
+from services.data_service.importers.dataset import iter_dataset_blocks, scan_daily_dataset
 
 
 def _make_boundary_fqdb(root: Path) -> tuple[Path, Path]:
@@ -177,17 +177,17 @@ class TestUnifiedIntegrationAndBoundaries(unittest.TestCase):
             future=1,
             catalog=self.catalog,
         )
-        self.assertEqual(payload["provider"], "fqdb")
+        self.assertEqual(payload["source_type"], "fqdb_catalog")
         self.assertEqual(payload["symbols"], ["A"])
         self.assertGreaterEqual(len(payload["frames"]), 4)
 
-        plan = scan_fqdb_daily(catalog_root=self.cat_root, data_root=self.data_root, block_days=2)
+        plan = scan_daily_dataset(catalog_root=self.cat_root, data_root=self.data_root, block_days=2)
         self.assertEqual(plan.symbols, ["A", "B"])
-        blocks = list(iter_fqdb_blocks(plan))
+        blocks = list(iter_dataset_blocks(plan))
         self.assertEqual(sum(rows for _, rows, _ in blocks), 5)
 
     def test_data_service_fqdb_handler_and_grpc_contract_messages(self) -> None:
-        handler = FqdbServiceHandler(catalog=self.catalog)
+        handler = DataServiceHandler(catalog=self.catalog)
         cat_summary = handler.get_catalog()
         self.assertEqual(cat_summary["dataset_count"], 2)
 
