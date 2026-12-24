@@ -152,14 +152,42 @@ def factor_publications(evaluator, symbols, membership, first_signal, rebalance,
     return all_factors, all_factors[first_signal:], valid, ready, reasons
 
 
+def _run_unified_worker(directory, request, factory):
+    from .multi_freq_engine import run_unified_simulation
+    (directory / "factor.py").write_text(request["source_code"])
+    if factory is None:
+        factor_cls = load_factor(directory / "factor.py", request["factor_class"], request.get("factor_params", {}))
+        # load_factor returns a zero-arg factory; inspect its class or wrap directly
+        sample = factor_cls()
+        cls = type(sample)
+    else:
+        sample = factory()
+        cls = type(sample)
+    result = run_unified_simulation(cls, request)
+    (directory / "result.json").write_text(json.dumps(result, ensure_ascii=False, allow_nan=False))
+    (directory / "values-ready.json").write_text(json.dumps({"ready": True}))
+    return result
+
+
 def run(directory, *, factory=None):
-    import _factorpool_native as native
     directory = Path(directory)
     values_ready = directory / "values-ready.json"
     values_ready.unlink(missing_ok=True)
     request = json.loads((directory / "request.json").read_text())
     from .script import bind_request
     request = bind_request(request)
+    data = request.get("data", {})
+    settings = request.get("settings", {})
+    provider = data.get("provider", "catalog")
+    frequency = settings.get("frequency", data.get("frequency", "1d"))
+    try:
+        import _factorpool_native as native
+        has_native = True
+    except ImportError:
+        native = None
+        has_native = False
+    if (not has_native) or provider in ("catalog", "fqdb", "parquet") or frequency != "1d":
+        return _run_unified_worker(directory, request, factory)
     validate(request)
     horizons, annual_days, decay_steps = report_options(request["analysis"])
     started = time.perf_counter()

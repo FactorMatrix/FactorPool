@@ -1,19 +1,21 @@
-"""Research Indicator frontend over the shared native graph and Pool kernels."""
+"""FactorPool research Indicator, Consolidator, and unified execution facade."""
 
-__all__ = ["PythonIndicator", "IndicatorDataPoint", "BaseData", "TradeBar", "TradeBarConsolidator"]
+__all__ = [
+    "PythonIndicator",
+    "IndicatorDataPoint",
+    "BaseData",
+    "TradeBar",
+    "BaseConsolidator",
+    "TradeBarConsolidator",
+]
 
 
 def __getattr__(name):
-    # Keep the AST-only configuration CLI independent of native/scientific imports.
-    if name == 'PythonIndicator':
+    # Keep the AST-only configuration CLI independent of scientific/native imports.
+    if name == "PythonIndicator":
         from .entry import PythonIndicator
         return PythonIndicator
-    if name in ('IndicatorDataPoint', 'BaseData', 'TradeBar'):
-        import factortrader
-        return getattr(factortrader, name)
-    if name == 'TradeBarConsolidator':
-        from .indicator_state import native_binding
-        native_binding()
-        from factortrader.consolidators import TradeBarConsolidator
-        return TradeBarConsolidator
+    if name in ("BaseConsolidator", "TradeBarConsolidator", "TradeBar", "BaseData", "IndicatorDataPoint"):
+        from . import consolidator
+        return getattr(consolidator, name)
     raise AttributeError(name)
