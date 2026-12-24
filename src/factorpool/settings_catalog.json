@@ -91,7 +91,7 @@
       "location": "config.settings",
       "category": "execution_semantics",
       "type": "integer",
-      "project_default": 1,
+      "project_default": 0,
       "legal_values": {"min": 0, "max": 512, "unit": "base_frequency_bars"},
       "stage": "信号延迟（单位始终为基础 frequency 的 bar 数，按交易日历推进）",
       "status": "implemented_verified",
@@ -104,7 +104,7 @@
       "type": "integer",
       "project_default": 0,
       "legal_values": {"min": 0, "max": 512, "unit": "valid_factor_publications"},
-      "stage": "因子输出线性衰减（单位为有效因子发布次数，未发布时不推进）",
+      "stage": "因子输出线性衰减（0/1 不衰减，d>=2 为长度 d 的线性衰减窗口，基于有效因子发布序列）",
       "status": "implemented_verified",
       "options": []
     },

@@ -33,9 +33,12 @@ class CoreExamplesTests(unittest.TestCase):
         # Build daily Parquet dataset (60 trading days x 6 symbols)
         dates = pd.bdate_range("2023-11-01", periods=60)
         d_rows = []
+        last_close = {sym: 10.0 + s_idx for s_idx, sym in enumerate(symbols)}
         for t, dt in enumerate(dates):
             for s_idx, sym in enumerate(symbols):
                 close = 10.0 + 0.05 * t + s_idx + float(rng.normal(0, 0.2))
+                prev_close = last_close[sym]
+                last_close[sym] = close
                 d_rows.append({
                     "instrument": sym,
                     "trading_date": dt.strftime("%Y-%m-%d"),
@@ -43,6 +46,7 @@ class CoreExamplesTests(unittest.TestCase):
                     "high": close + 0.1,
                     "low": close - 0.1,
                     "close": close,
+                    "prev_close": prev_close,
                     "volume": 10000.0 + float(rng.uniform(0, 2000)),
                 })
         d_path = self.root / "cn_1d.parquet"

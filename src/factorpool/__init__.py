@@ -1,4 +1,4 @@
-"""FactorPool research Indicator, Consolidator, and decoupled factor computation facade."""
+"""FactorPool research Indicator, Consolidator, decoupled factor computation, and C++20 backtest facade."""
 
 __all__ = [
     "PythonIndicator",
@@ -16,6 +16,14 @@ __all__ = [
     "compute_factor_on_panel",
     "compute_factor_streaming",
     "compute_warmup_bars",
+    "PreparedMarket",
+    "SimulationSession",
+    "aggregate_returns",
+    "build_trading_day_ids",
+    "compute_returns",
+    "prepare_market",
+    "simulate",
+    "simulate_batch",
 ]
 
 
@@ -46,4 +54,16 @@ def __getattr__(name):
     ):
         from . import factor_engine
         return getattr(factor_engine, name)
+    if name in (
+        "PreparedMarket",
+        "SimulationSession",
+        "aggregate_returns",
+        "build_trading_day_ids",
+        "compute_returns",
+        "prepare_market",
+        "simulate",
+        "simulate_batch",
+    ):
+        from . import backtest
+        return getattr(backtest, name)
     raise AttributeError(name)
