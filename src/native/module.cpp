@@ -4,6 +4,7 @@
 #include "alpha_targets.hpp"
 #include "series_transforms.hpp"
 #include "unified_ops.hpp"
+#include "sim_engine.hpp"
 
 static PyObject* compute_threads(PyObject*, PyObject*) {
   try { return PyLong_FromSize_t(fp::compute_threads()); }
@@ -58,6 +59,22 @@ static PyMethodDef methods[] = {
      "Execute an elementwise arithmetic or logical operator in C++20 over contiguous float64 buffers."},
     {"op_context_stats", op_context_stats, METH_VARARGS,
      "Return native C++ operator execution counters (ts_calls, cs_calls, elem_calls, total_calls, symbol_count)."},
+    {"sim_compute_returns", reinterpret_cast<PyCFunction>(sim_compute_returns), METH_VARARGS | METH_KEYWORDS,
+     "Compute unified daily/intraday returns in C++20 enforcing close/prev_close - 1 and volume-zero-v1 no-trade semantics."},
+    {"sim_aggregate_returns", sim_aggregate_returns, METH_VARARGS,
+     "Compound base-frequency returns into custom aggregated intervals via prod(1 + R_base) - 1 in C++20."},
+    {"sim_prepare_market", reinterpret_cast<PyCFunction>(sim_prepare_market), METH_VARARGS | METH_KEYWORDS,
+     "Build a read-only shared C++ SimMarket capsule (returns, tradable mask, trading_day_ids, groups) reusable across factors and sweeps."},
+    {"sim_run", reinterpret_cast<PyCFunction>(sim_run), METH_VARARGS | METH_KEYWORDS,
+     "Run a complete unified C++20 backtest (delay, decay via BrainTemporal, neutralization, truncation, holding drift, IC/RankIC, quantiles, compound NAV metrics)."},
+    {"sim_run_batch", reinterpret_cast<PyCFunction>(sim_run_batch), METH_VARARGS | METH_KEYWORDS,
+     "Run parallel multi-factor C++20 backtests sharing a single read-only SimMarket capsule with GIL released."},
+    {"sim_session_create", reinterpret_cast<PyCFunction>(sim_session_create), METH_VARARGS | METH_KEYWORDS,
+     "Create a streaming chunked C++20 backtest session with bounded memory and cross-chunk state."},
+    {"sim_session_step", sim_session_step, METH_VARARGS,
+     "Feed a contiguous time chunk into an active streaming C++20 backtest session."},
+    {"sim_session_finalize", sim_session_finalize, METH_VARARGS,
+     "Finalize a streaming C++20 backtest session and return full performance, IC, and quantile metrics."},
     {nullptr, nullptr, 0, nullptr}};
 
 static PyModuleDef module = {PyModuleDef_HEAD_INIT,

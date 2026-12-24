@@ -19,6 +19,7 @@ Python3_add_library(_factorpool_native MODULE
   brain_temporal.cpp
   brain_cross.cpp
   calendar_window.cpp
+  sim_engine.cpp
 )
 target_link_libraries(_factorpool_native PRIVATE Threads::Threads)
 target_compile_options(_factorpool_native PRIVATE -O3 -Wall -Wextra -Wpedantic)
