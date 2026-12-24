@@ -427,9 +427,14 @@ class FactorComputeEngine:
 
         return values, published_mask, value_valid_mask, ready_mask, warmup_completed_bar, t_cons_s, t_comp_s
 
-    def execute_panel(self, panel: FactorPanel) -> FactorResult:
+    def execute_panel(self, panel: FactorPanel, *, keep_warmup_rows: bool = True) -> FactorResult:
         """Execute indicator on a single in-memory FactorPanel."""
-        return self.execute_chunks([panel], start_date=panel.start_date, end_date=panel.end_date)
+        return self.execute_chunks(
+            [panel],
+            start_date=panel.start_date,
+            end_date=panel.end_date,
+            keep_warmup_rows=keep_warmup_rows,
+        )
 
     def execute_chunks(
         self,
@@ -720,11 +725,12 @@ def compute_factor_on_panel(
     indicator: Any,
     panel: FactorPanel,
     *,
+    keep_warmup_rows: bool = True,
     publication_conflict: PublicationConflictPolicy = "last_wins",
 ) -> FactorResult:
     """Compute factor values over a single FactorPanel without any simulation coupling."""
     engine = FactorComputeEngine(indicator, publication_conflict=publication_conflict)
-    return engine.execute_panel(panel)
+    return engine.execute_panel(panel, keep_warmup_rows=keep_warmup_rows)
 
 
 def compute_factor_streaming(
@@ -796,7 +802,7 @@ def compute_factor(
                 parquet_compression=parquet_compression,
                 parquet_published_only=parquet_published_only,
             )
-        return compute_factor_on_panel(indicator, panel, publication_conflict=publication_conflict)
+        return compute_factor_on_panel(indicator, panel, keep_warmup_rows=keep_warmup_rows, publication_conflict=publication_conflict)
 
     base_freq = str(settings.get("frequency") or data.get("frequency") or "1d")
     market = data.get("market") or settings.get("market") or settings.get("region")
@@ -847,7 +853,7 @@ def compute_factor(
             parquet_compression=parquet_compression,
             parquet_published_only=parquet_published_only,
         )
-    return compute_factor_on_panel(indicator, loaded, publication_conflict=publication_conflict)
+    return compute_factor_on_panel(indicator, loaded, keep_warmup_rows=keep_warmup_rows, publication_conflict=publication_conflict)
 
 
 __all__ = [
