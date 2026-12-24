@@ -8,23 +8,31 @@ import SimulationResults from "./components/SimulationResults.vue";
 import TutorialPanel from "./components/TutorialPanel.vue";
 import ComputeWorkbench from "./components/ComputeWorkbench.vue";
 import { api } from "./api";
-const source = ref(""), name = ref("20日低成交量因子");
+const source = ref(""), name = ref("日频量价反转因子");
 const defaults = () => ({
-  type: "REGULAR",
-  base: { start_date: "2016-01-01", end_date: "2026-01-01", frequency: "1d" },
-  data: { provider: "market_matrix", universe: "all_a_dynamic", adjustment: "raw", factor_price: "quote_adjusted" },
+  settings: {
+    instrument_type: "EQUITY",
+    region: "CHN",
+    universe: "ALL_A",
+    frequency: "1d",
+    start_date: "2016-01-01",
+    end_date: "2026-01-01",
+    delay: 1,
+    decay: 0,
+    neutralization: "MARKET",
+    truncation: 0,
+    pasteurization: "ON",
+    nan_handling: "OFF",
+    test_period: "P0Y0M",
+  },
+  data: { fields: {} },
   factor: {},
-  analysis: { groups: 3, horizons: [1], decay_steps: 10, annual_days: 252,
-    min_ic_pairs: 3, icir_ddof: 1, book_size: 1, pnl_unit: "BOOK", trace_dates: [] },
-  settings: { decay: 0, truncation: 0, neutralization: "MARKET", pasteurization: "ON",
-    testPeriod: "P0Y0M", visualization: true },
 });
 const clone = value => JSON.parse(JSON.stringify(value));
 function workspaceDefaults(value = {}) {
   const result = defaults();
-  for (const key of ["base", "data", "analysis", "settings"])
-    result[key] = { ...result[key], ...clone(value[key] || {}) };
-  result.type = value.type ?? result.type;
+  result.settings = { ...result.settings, ...clone(value.settings || {}) };
+  result.data = { fields: {}, ...clone(value.data || {}) };
   result.factor = clone(value.factor || {});
   return result;
 }
@@ -45,6 +53,7 @@ const factors = ref([]),
   examples = ref([]),
   operators = ref([]),
   sources = ref([]),
+  catalogDatasets = ref([]),
   selected = ref([]),
   factorId = ref(null);
 const task = ref(null),
@@ -206,11 +215,13 @@ async function refreshLists() {
 }
 function example(item) {
   source.value = item.source_code;
-  name.value = item.name.includes("volume_rank")
-    ? "成交量多阶段截面"
-    : item.name.includes("close_mean")
-      ? "收盘均值 · Python"
-      : "20日低成交量因子";
+  name.value = item.name.includes("timed_minute")
+    ? "定时分钟因子 (<=10:30)"
+    : item.name.includes("minute_factor")
+      ? "5分钟聚合反转因子"
+      : item.name.includes("partial_override")
+        ? "局部覆盖动量因子"
+        : "日频量价反转因子";
   factorId.value = null;
 }
 async function save() {
@@ -265,7 +276,7 @@ function clearDraft() {
   notice.value = "";
   if (examples.value.length)
     example(
-      examples.value.find((e) => e.name === "low_volume.py") ||
+      examples.value.find((e) => e.name === "daily_factor.py") ||
         examples.value[0],
     );
 }
@@ -437,14 +448,19 @@ function loadSnapshot() {
 onMounted(async () => {
   window.addEventListener("hashchange", followLearnLink);
   await action(async () => {
-    [examples.value, sources.value, operators.value] = await Promise.all([
+    const [exList, srcList, opList, catRes] = await Promise.all([
       api("/examples"),
       api("/data-sources"),
       api("/operators"),
+      api("/data/catalog").catch(() => ({ datasets: [] })),
     ]);
+    examples.value = exList;
+    sources.value = srcList;
+    operators.value = opList;
+    catalogDatasets.value = catRes?.datasets || [];
     if (examples.value.length)
       example(
-        examples.value.find((e) => e.name === "low_volume.py") ||
+        examples.value.find((e) => e.name === "daily_factor.py") ||
           examples.value[0],
       );
     await refreshLists();
@@ -596,10 +612,12 @@ onBeforeUnmount(() => {
                 :key="workspaceId"
                 v-model="source"
                 :operators="operators"
+                :catalog-datasets="catalogDatasets"
+                :resolve-error="resolveError"
               /><WorkspaceSettings
                 v-if="settingsOpen"
                 :values="settings"
-                :sources="sources"
+                :catalog-datasets="catalogDatasets"
                 :resolved="resolvedScript"
                 :resolve-error="resolveError"
                 :resolving="resolving"
