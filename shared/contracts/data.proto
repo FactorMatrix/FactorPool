@@ -10,10 +10,12 @@ service DataService {
   rpc VerifyPublication(ReceiptRequest) returns (ReceiptReply);
   rpc Values(ValuesRequest) returns (JsonReply);
   rpc Health(Empty) returns (JsonReply);
-  rpc FqdbCatalog(Empty) returns (JsonReply);
-  rpc FqdbPreview(JsonRequest) returns (JsonReply);
-  rpc FqdbCompute(JsonRequest) returns (JsonReply);
-  rpc FqdbExport(JsonRequest) returns (BinaryReply);
+  rpc DataCatalog(Empty) returns (JsonReply);
+  rpc DataRegister(JsonRequest) returns (JsonReply);
+  rpc DataUnregister(JsonRequest) returns (JsonReply);
+  rpc DataPreview(JsonRequest) returns (JsonReply);
+  rpc DataCompute(JsonRequest) returns (JsonReply);
+  rpc DataExport(JsonRequest) returns (BinaryReply);
 }
 message Empty {}
 message JsonRequest { bytes json = 1; }

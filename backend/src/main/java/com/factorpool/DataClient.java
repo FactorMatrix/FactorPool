@@ -68,26 +68,34 @@ public class DataClient {
       throw unavailable(error);
     }
   }
-  JsonNode fqdbCatalog() {
-    try {return decode(stub.withDeadlineAfter(timeout,TimeUnit.SECONDS).fqdbCatalog(Empty.getDefaultInstance()));}
-    catch(StatusRuntimeException error) {throw translateFqdbError(error);}
+  JsonNode dataCatalog() {
+    try {return decode(stub.withDeadlineAfter(timeout,TimeUnit.SECONDS).dataCatalog(Empty.getDefaultInstance()));}
+    catch(StatusRuntimeException error) {throw translateDataError(error);}
   }
-  JsonNode fqdbPreview(JsonNode body) {
-    try {return decode(stub.withDeadlineAfter(timeout,TimeUnit.SECONDS).fqdbPreview(JsonRequest.newBuilder().setJson(encode(body)).build()));}
-    catch(StatusRuntimeException error) {throw translateFqdbError(error);}
+  JsonNode dataRegister(JsonNode body) {
+    try {return decode(stub.withDeadlineAfter(timeout,TimeUnit.SECONDS).dataRegister(JsonRequest.newBuilder().setJson(encode(body)).build()));}
+    catch(StatusRuntimeException error) {throw translateDataError(error);}
   }
-  JsonNode fqdbCompute(JsonNode body) {
-    try {return decode(stub.withDeadlineAfter(Math.max(timeout,60),TimeUnit.SECONDS).fqdbCompute(JsonRequest.newBuilder().setJson(encode(body)).build()));}
-    catch(StatusRuntimeException error) {throw translateFqdbError(error);}
+  JsonNode dataUnregister(JsonNode body) {
+    try {return decode(stub.withDeadlineAfter(timeout,TimeUnit.SECONDS).dataUnregister(JsonRequest.newBuilder().setJson(encode(body)).build()));}
+    catch(StatusRuntimeException error) {throw translateDataError(error);}
   }
-  BinaryReply fqdbExport(JsonNode body) {
-    try {return stub.withDeadlineAfter(Math.max(timeout,60),TimeUnit.SECONDS).fqdbExport(JsonRequest.newBuilder().setJson(encode(body)).build());}
-    catch(StatusRuntimeException error) {throw translateFqdbError(error);}
+  JsonNode dataPreview(JsonNode body) {
+    try {return decode(stub.withDeadlineAfter(timeout,TimeUnit.SECONDS).dataPreview(JsonRequest.newBuilder().setJson(encode(body)).build()));}
+    catch(StatusRuntimeException error) {throw translateDataError(error);}
   }
-  RuntimeException translateFqdbError(StatusRuntimeException error) {
+  JsonNode dataCompute(JsonNode body) {
+    try {return decode(stub.withDeadlineAfter(Math.max(timeout,60),TimeUnit.SECONDS).dataCompute(JsonRequest.newBuilder().setJson(encode(body)).build()));}
+    catch(StatusRuntimeException error) {throw translateDataError(error);}
+  }
+  BinaryReply dataExport(JsonNode body) {
+    try {return stub.withDeadlineAfter(Math.max(timeout,60),TimeUnit.SECONDS).dataExport(JsonRequest.newBuilder().setJson(encode(body)).build());}
+    catch(StatusRuntimeException error) {throw translateDataError(error);}
+  }
+  RuntimeException translateDataError(StatusRuntimeException error) {
     if(error.getStatus().getCode()==Status.Code.INVALID_ARGUMENT || error.getStatus().getCode()==Status.Code.FAILED_PRECONDITION) {
       String detail=error.getStatus().getDescription();
-      throw new IllegalArgumentException(detail!=null && !detail.isBlank()?detail:"Invalid FQDB compute request");
+      throw new IllegalArgumentException(detail!=null && !detail.isBlank()?detail:"Invalid data compute request");
     }
     return unavailable(error);
   }

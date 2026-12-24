@@ -17,7 +17,7 @@ from ..postgres import transaction
 from ..postgres.market import PostgresMarketSource, MarketSnapshotNotFound
 from ..postgres.values import ValueStore
 from ..prepared_matrices import PreparedMatrices
-from ..fqdb_handler import FqdbServiceHandler
+from ..data_handler import DataServiceHandler
 from ..redis_cache import Cache
 from factorpool.data.errors import FactorPoolComputeError
 
@@ -39,12 +39,12 @@ def endpoint(method):
 
 
 class DataService(data_pb2_grpc.DataServiceServicer):
-    def __init__(self, *, source=None, cache=None, values=None, prepared=None, fqdb=None):
+    def __init__(self, *, source=None, cache=None, values=None, prepared=None, data_handler=None):
         self.source = source or PostgresMarketSource(verify_reads=False)
         self.cache = cache or Cache()
         self.values = values or ValueStore()
         self.prepared = prepared or PreparedMatrices(verify_reads=False)
-        self.fqdb = fqdb or FqdbServiceHandler()
+        self.data_handler = data_handler or DataServiceHandler()
         self.token = os.environ.get("FACTORPOOL_INTERNAL_TOKEN", "")
         self.max_chunk = int(os.environ.get("FACTORPOOL_CACHE_CHUNK_MAX_BYTES", "4194304"))
         self.max_batch = int(os.environ.get("FACTORPOOL_CACHE_BATCH_MAX_BYTES", "33554432"))
@@ -265,21 +265,31 @@ class DataService(data_pb2_grpc.DataServiceServicer):
             prepared_stats=dict(self.prepared.stats), redis_errors=self.cache.errors)))
 
     @endpoint
-    def FqdbCatalog(self, request, context):
-        return pb.JsonReply(json=json_bytes(self.fqdb.get_catalog()))
+    def DataCatalog(self, request, context):
+        return pb.JsonReply(json=json_bytes(self.data_handler.get_catalog()))
 
     @endpoint
-    def FqdbPreview(self, request, context):
-        payload = self.fqdb.parse_json_bytes(request.json)
-        return pb.JsonReply(json=json_bytes(self.fqdb.preview(payload)))
+    def DataRegister(self, request, context):
+        payload = self.data_handler.parse_json_bytes(request.json)
+        return pb.JsonReply(json=json_bytes(self.data_handler.register_dataset(payload)))
 
     @endpoint
-    def FqdbCompute(self, request, context):
-        payload = self.fqdb.parse_json_bytes(request.json)
-        return pb.JsonReply(json=json_bytes(self.fqdb.compute(payload)))
+    def DataUnregister(self, request, context):
+        payload = self.data_handler.parse_json_bytes(request.json)
+        return pb.JsonReply(json=json_bytes(self.data_handler.unregister_dataset(payload)))
 
     @endpoint
-    def FqdbExport(self, request, context):
-        payload = self.fqdb.parse_json_bytes(request.json)
-        raw, content_type, filename = self.fqdb.export(payload)
+    def DataPreview(self, request, context):
+        payload = self.data_handler.parse_json_bytes(request.json)
+        return pb.JsonReply(json=json_bytes(self.data_handler.preview(payload)))
+
+    @endpoint
+    def DataCompute(self, request, context):
+        payload = self.data_handler.parse_json_bytes(request.json)
+        return pb.JsonReply(json=json_bytes(self.data_handler.compute(payload)))
+
+    @endpoint
+    def DataExport(self, request, context):
+        payload = self.data_handler.parse_json_bytes(request.json)
+        raw, content_type, filename = self.data_handler.export(payload)
         return pb.BinaryReply(payload=raw, content_type=content_type, filename=filename)

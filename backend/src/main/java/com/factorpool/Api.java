@@ -130,21 +130,29 @@ public class Api {
                           "available", true, "frequency", List.of("1d"),
                           "adjustment", List.of("raw"), "synthetic", true));
   }
-  @GetMapping("/fqdb/catalog")
-  Object fqdbCatalog() {
-    return store.data.fqdbCatalog();
+  @GetMapping("/data/catalog")
+  Object dataCatalog() {
+    return store.data.dataCatalog();
   }
-  @PostMapping("/fqdb/preview")
-  Object fqdbPreview(@RequestBody JsonNode body) {
-    return store.data.fqdbPreview(body);
+  @PostMapping("/data/register")
+  Object dataRegister(@RequestBody JsonNode body) {
+    return store.data.dataRegister(body);
   }
-  @PostMapping("/fqdb/compute")
-  Object fqdbCompute(@RequestBody JsonNode body) {
-    return store.data.fqdbCompute(body);
+  @PostMapping("/data/unregister")
+  Object dataUnregister(@RequestBody JsonNode body) {
+    return store.data.dataUnregister(body);
   }
-  @PostMapping("/fqdb/export")
-  ResponseEntity<byte[]> fqdbExport(@RequestBody JsonNode body) {
-    var reply = store.data.fqdbExport(body);
+  @PostMapping("/data/preview")
+  Object dataPreview(@RequestBody JsonNode body) {
+    return store.data.dataPreview(body);
+  }
+  @PostMapping("/data/compute")
+  Object dataCompute(@RequestBody JsonNode body) {
+    return store.data.dataCompute(body);
+  }
+  @PostMapping("/data/export")
+  ResponseEntity<byte[]> dataExport(@RequestBody JsonNode body) {
+    var reply = store.data.dataExport(body);
     String filename = reply.getFilename().isBlank() ? "factorpool_export.csv" : reply.getFilename();
     String contentType = reply.getContentType().isBlank() ? MediaType.APPLICATION_OCTET_STREAM_VALUE : reply.getContentType();
     return ResponseEntity.ok()
