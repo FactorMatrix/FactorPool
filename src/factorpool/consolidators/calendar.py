@@ -25,15 +25,15 @@ def compute_calendar_window_key_and_end(
         token = period.strip().lower()
         close_t = session_profile.daily_close_time
         close_delta = pd.Timedelta(hours=close_t.hour, minutes=close_t.minute, seconds=close_t.second)
-        if token in ("1d", "daily", "day"):
+        if token in ("1d", "d", "daily", "day"):
             d = ts.date()
             return ("1d", d), ts.normalize() + close_delta
-        if token in ("1w", "weekly", "week"):
+        if token in ("1w", "w", "weekly", "week"):
             iso = ts.isocalendar()
             key = ("1w", int(iso[0]), int(iso[1]))
             week_end = ts.normalize() + pd.Timedelta(days=(4 - ts.weekday())) + close_delta
             return key, week_end
-        if token in ("1m_cal", "1mo", "monthly", "month"):
+        if token in ("1m_cal", "1mo", "m", "monthly", "month"):
             key = ("1M", ts.year, ts.month)
             month_end = (ts.normalize() + pd.offsets.MonthEnd(0)) + close_delta
             return key, month_end

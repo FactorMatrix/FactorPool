@@ -25,67 +25,26 @@ from ..adapter import (
 )
 from ..errors import ErrorCode, FactorPoolComputeError
 from ..semantics import FieldMetadata, FieldSemantics, classify_field_semantics
+from ._arrow_io import (
+    _arrow_type_name,
+    build_arrow_filter_expression,
+    iter_arrow_dataset_batches,
+    read_arrow_dataset_range,
+)
 
 
-def build_arrow_filter_expression(
-    schema: pa.Schema,
-    *,
-    instrument_col: str | None,
-    instruments: Sequence[str] | None,
-    date_col: str | None,
-    start_date: str | None,
-    end_date: str | None,
-) -> ds.Expression | None:
-    """Build a PyArrow Dataset filter expression matching physical Arrow column types."""
-    exprs: list[ds.Expression] = []
-
-    if instrument_col and instruments and instrument_col in schema.names:
-        inst_type = schema.field(instrument_col).type
-        if pa.types.is_string(inst_type) or pa.types.is_large_string(inst_type):
-            exprs.append(ds.field(instrument_col).isin([str(x) for x in instruments]))
-        elif pa.types.is_integer(inst_type):
-            try:
-                exprs.append(ds.field(instrument_col).isin([int(x) for x in instruments]))
-            except ValueError:
-                pass
-
-    if date_col and date_col in schema.names and (start_date or end_date):
-        arrow_type = schema.field(date_col).type
-        if pa.types.is_string(arrow_type) or pa.types.is_large_string(arrow_type):
-            if start_date:
-                exprs.append(ds.field(date_col) >= str(start_date))
-            if end_date:
-                exprs.append(ds.field(date_col) <= str(end_date))
-        elif pa.types.is_date(arrow_type):
-            if start_date:
-                exprs.append(ds.field(date_col) >= date.fromisoformat(start_date))
-            if end_date:
-                exprs.append(ds.field(date_col) <= date.fromisoformat(end_date))
-        elif pa.types.is_timestamp(arrow_type):
-            tz = arrow_type.tz
-            if start_date:
-                lo = pd.Timestamp(start_date, tz=tz) if tz else pd.Timestamp(start_date)
-                exprs.append(ds.field(date_col) >= lo)
-            if end_date:
-                hi = pd.Timestamp(end_date, tz=tz) if tz else pd.Timestamp(end_date)
-                hi = hi + pd.Timedelta(days=1) - pd.Timedelta(microseconds=1)
-                exprs.append(ds.field(date_col) <= hi)
-
-    if not exprs:
-        return None
-    combined = exprs[0]
-    for item in exprs[1:]:
-        combined = combined & item
-    return combined
-
-
-def _normalize_date_str(val: Any) -> str | None:
+def _normalize_date_str(val: Any, *, date_encoding: str | None = None) -> str | None:
     if val is None or pd.isna(val):
         return None
     if isinstance(val, datetime):
         return val.strftime("%Y-%m-%d")
     if isinstance(val, date):
         return val.isoformat()
+    enc = (date_encoding or "").strip().lower()
+    if enc == "yyyymmdd" and isinstance(val, int):
+        s = f"{val:08d}"
+        if len(s) == 8:
+            return f"{s[:4]}-{s[4:6]}-{s[6:8]}"
     text = str(val).strip()
     if len(text) >= 10 and text[4] == "-" and text[7] == "-":
         return text[:10]
@@ -93,38 +52,6 @@ def _normalize_date_str(val: Any) -> str | None:
         return pd.Timestamp(text).strftime("%Y-%m-%d")
     except Exception:
         return None
-
-
-def _arrow_type_name(arrow_type: pa.DataType) -> str:
-    if pa.types.is_float64(arrow_type):
-        return "float64"
-    if pa.types.is_float32(arrow_type):
-        return "float32"
-    if pa.types.is_float16(arrow_type):
-        return "float16"
-    if pa.types.is_int64(arrow_type):
-        return "int64"
-    if pa.types.is_int32(arrow_type):
-        return "int32"
-    if pa.types.is_int16(arrow_type):
-        return "int16"
-    if pa.types.is_int8(arrow_type):
-        return "int8"
-    if pa.types.is_uint64(arrow_type):
-        return "uint64"
-    if pa.types.is_uint32(arrow_type):
-        return "uint32"
-    if pa.types.is_decimal(arrow_type):
-        return "decimal"
-    if pa.types.is_string(arrow_type) or pa.types.is_large_string(arrow_type):
-        return "string"
-    if pa.types.is_boolean(arrow_type):
-        return "bool"
-    if pa.types.is_date(arrow_type):
-        return "date"
-    if pa.types.is_timestamp(arrow_type):
-        return "timestamp"
-    return str(arrow_type)
 
 
 @dataclass
@@ -217,13 +144,15 @@ class ParquetDataAdapter:
         files: list[Path],
         dataset_id: str,
         date_col: str | None,
+        *,
+        date_encoding: str | None = None,
     ) -> tuple[list[PeriodPackage], str | None, str | None]:
         """Inspect Parquet footer metadata without reading row payloads."""
         packages: list[PeriodPackage] = []
         all_starts: list[str] = []
         all_ends: list[str] = []
 
-        for idx, file_path in enumerate(files):
+        for file_path in files:
             try:
                 pf = pq.ParquetFile(file_path)
                 meta = pf.metadata
@@ -239,8 +168,8 @@ class ParquetDataAdapter:
                             col_meta = meta.row_group(rg_idx).column(col_idx)
                             stats = col_meta.statistics
                             if stats is not None and stats.has_min_max:
-                                lo = _normalize_date_str(stats.min)
-                                hi = _normalize_date_str(stats.max)
+                                lo = _normalize_date_str(stats.min, date_encoding=date_encoding)
+                                hi = _normalize_date_str(stats.max, date_encoding=date_encoding)
                                 if lo and (min_d is None or lo < min_d):
                                     min_d = lo
                                 if hi and (max_d is None or hi > max_d):
@@ -349,6 +278,7 @@ class ParquetDataAdapter:
             files,
             dataset_id,
             axes["date_column"] or axes["time_column"],
+            date_encoding=config.date_encoding,
         )
         avail = sum(1 for p in periods if p.is_available)
         empty = sum(1 for p in periods if p.is_declared_empty)
@@ -383,6 +313,7 @@ class ParquetDataAdapter:
             source_type=self.source_type,
             available=avail > 0,
             source_uri=source_uri,
+            date_encoding=config.date_encoding,
         )
 
         self._entries[dataset_id] = _RegisteredParquetEntry(
@@ -438,66 +369,15 @@ class ParquetDataAdapter:
         try:
             table = entry.arrow_dataset.to_table(columns=[date_col])
             series = table.column(0).to_pandas()
-            days = sorted(pd.to_datetime(series, errors="coerce").dropna().dt.strftime("%Y-%m-%d").unique().tolist())
+            if (meta.date_encoding or "").strip().lower() == "yyyymmdd" and pd.api.types.is_integer_dtype(series.dtype):
+                days = sorted({f"{int(v):08d}" for v in series.dropna().tolist()})
+                days = [f"{d[:4]}-{d[4:6]}-{d[6:8]}" for d in days if len(d) == 8]
+            else:
+                days = sorted(pd.to_datetime(series, errors="coerce").dropna().dt.strftime("%Y-%m-%d").unique().tolist())
         except Exception:
             days = []
         self._trading_days_cache[ds_id] = days
         return days
-
-    def _build_scanner(
-        self,
-        entry: _RegisteredParquetEntry,
-        dataset: DatasetMetadata,
-        *,
-        columns: list[str] | None,
-        instruments: list[str] | None,
-        start_date: str | None,
-        end_date: str | None,
-        batch_size: int | None = None,
-    ) -> tuple[ds.Scanner, list[str] | None, str | None]:
-        schema = entry.arrow_dataset.schema
-        proj_cols = [c for c in columns if c in schema.names] if columns else None
-        date_filter_col = (dataset.date_column or dataset.time_column) if (dataset.has_time_axis and not dataset.is_financial) else None
-        filter_expr = build_arrow_filter_expression(
-            schema,
-            instrument_col=dataset.instrument_column,
-            instruments=instruments,
-            date_col=date_filter_col,
-            start_date=start_date,
-            end_date=end_date,
-        )
-        kwargs: dict[str, Any] = {"columns": proj_cols, "filter": filter_expr}
-        if batch_size is not None:
-            kwargs["batch_size"] = batch_size
-        return entry.arrow_dataset.scanner(**kwargs), proj_cols, date_filter_col
-
-    @staticmethod
-    def _post_filter(
-        df: pd.DataFrame,
-        dataset: DatasetMetadata,
-        *,
-        instruments: list[str] | None,
-        date_filter_col: str | None,
-        start_date: str | None,
-        end_date: str | None,
-    ) -> pd.DataFrame:
-        if df.empty:
-            return df
-        if dataset.instrument_column and instruments and dataset.instrument_column in df.columns:
-            inst_set = {str(x) for x in instruments}
-            mask = df[dataset.instrument_column].astype(str).isin(inst_set)
-            if not bool(mask.all()):
-                df = df.loc[mask]
-        if date_filter_col and date_filter_col in df.columns and (start_date or end_date):
-            date_strs = pd.to_datetime(df[date_filter_col]).dt.strftime("%Y-%m-%d")
-            mask = pd.Series(True, index=df.index)
-            if start_date:
-                mask &= date_strs >= start_date
-            if end_date:
-                mask &= date_strs <= end_date
-            if not bool(mask.all()):
-                df = df.loc[mask]
-        return df.reset_index(drop=True)
 
     def read_range(
         self,
@@ -509,34 +389,11 @@ class ParquetDataAdapter:
         end_date: str | None = None,
     ) -> pd.DataFrame:
         entry = self._entry(dataset.dataset_id)
-        try:
-            scanner, proj_cols, date_filter_col = self._build_scanner(
-                entry,
-                dataset,
-                columns=columns,
-                instruments=instruments,
-                start_date=start_date,
-                end_date=end_date,
-            )
-            table = scanner.to_table()
-        except Exception as exc:
-            raise FactorPoolComputeError(
-                ErrorCode.DATA_READ_ERROR,
-                f"Parquet 数据集读取失败: {dataset.dataset_id}",
-                dataset=dataset.dataset_id,
-                hint=str(exc),
-            ) from exc
-
-        if table.num_rows == 0:
-            empty_cols = proj_cols or [f.name for f in dataset.fields]
-            return pd.DataFrame(columns=empty_cols)
-
-        df = table.to_pandas()
-        return self._post_filter(
-            df,
+        return read_arrow_dataset_range(
+            entry.arrow_dataset,
             dataset,
+            columns=columns,
             instruments=instruments,
-            date_filter_col=date_filter_col,
             start_date=start_date,
             end_date=end_date,
         )
@@ -552,35 +409,12 @@ class ParquetDataAdapter:
         batch_size: int = 65536,
     ) -> Iterator[pd.DataFrame]:
         entry = self._entry(dataset.dataset_id)
-        try:
-            scanner, _, date_filter_col = self._build_scanner(
-                entry,
-                dataset,
-                columns=columns,
-                instruments=instruments,
-                start_date=start_date,
-                end_date=end_date,
-                batch_size=max(1, batch_size),
-            )
-            for batch in scanner.to_batches():
-                if batch.num_rows == 0:
-                    continue
-                df = self._post_filter(
-                    batch.to_pandas(),
-                    dataset,
-                    instruments=instruments,
-                    date_filter_col=date_filter_col,
-                    start_date=start_date,
-                    end_date=end_date,
-                )
-                if not df.empty:
-                    yield df
-        except FactorPoolComputeError:
-            raise
-        except Exception as exc:
-            raise FactorPoolComputeError(
-                ErrorCode.DATA_READ_ERROR,
-                f"Parquet 批量读取失败: {dataset.dataset_id}",
-                dataset=dataset.dataset_id,
-                hint=str(exc),
-            ) from exc
+        return iter_arrow_dataset_batches(
+            entry.arrow_dataset,
+            dataset,
+            columns=columns,
+            instruments=instruments,
+            start_date=start_date,
+            end_date=end_date,
+            batch_size=batch_size,
+        )

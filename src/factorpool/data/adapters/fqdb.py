@@ -1,7 +1,9 @@
 """FreeQuantDB adapters (local Catalog v6 + Parquet without SDK, and optional fqdb SDK).
 
-Automatically converts FQDB Catalog v6 metadata into FactorPool's universal
-DatasetMetadata so upper compute layers never couple to FQDB internals.
+Automatically converts FQDB Catalog v6 metadata (root index.json, dataset index.json,
+schema.json with multi-level groups, nested annual/monthly/daily *.parquet.json manifests,
+daily_rows, provided_range, and period_states no-increment dates) into FactorPool's
+universal DatasetMetadata so upper compute layers never couple to FQDB internals.
 """
 
 from __future__ import annotations
@@ -13,17 +15,15 @@ from pathlib import Path
 from typing import Any, Iterator
 
 import pandas as pd
-import pyarrow as pa
 import pyarrow.dataset as ds
-import pyarrow.parquet as pq
 
-from ..adapter import DataAdapter, DatasetMetadata, PeriodPackage, infer_dataset_axes
+from ..adapter import AUTO_AXIS, DataAdapter, DatasetMetadata, PeriodPackage, infer_dataset_axes
 from ..errors import ErrorCode, FactorPoolComputeError
 from ..semantics import FieldMetadata, FieldSemantics, classify_field_semantics
-from .parquet import build_arrow_filter_expression
+from ._arrow_io import iter_arrow_dataset_batches, read_arrow_dataset_range
 
 
-@lru_cache(maxsize=2048)
+@lru_cache(maxsize=4096)
 def _read_json_cached(path_str: str, mtime_ns: int) -> Any:
     try:
         return json.loads(Path(path_str).read_text(encoding="utf-8"))
@@ -38,6 +38,58 @@ def _read_json_cached(path_str: str, mtime_ns: int) -> Any:
 def _load_json(path: Path) -> Any:
     stat = path.stat()
     return _read_json_cached(str(path), stat.st_mtime_ns)
+
+
+def _infer_period_kind(period_id: str, fallback: str | None = None) -> str:
+    if fallback:
+        return str(fallback)
+    digits = "".join(ch for ch in str(period_id) if ch.isdigit())
+    if len(digits) == 4:
+        return "year"
+    if len(digits) == 6:
+        return "month"
+    if len(digits) == 8:
+        return "day"
+    return "period"
+
+
+def _flatten_groups(raw_groups: dict[str, Any] | None, prefix: str = "") -> dict[str, str]:
+    """Flatten single-level or nested multi-level schema.json groups into key -> label map."""
+    out: dict[str, str] = {}
+    if not isinstance(raw_groups, dict):
+        return out
+    for key, val in raw_groups.items():
+        full_key = f"{prefix}.{key}" if prefix else str(key)
+        if isinstance(val, dict):
+            label = val.get("label") or val.get("title") or str(key)
+            out[full_key] = str(label)
+            if full_key != str(key) and str(key) not in out:
+                out[str(key)] = str(label)
+            children = val.get("children") or val.get("subgroups") or val.get("groups")
+            if isinstance(children, dict):
+                out.update(_flatten_groups(children, prefix=full_key))
+        else:
+            out[full_key] = str(val)
+    return out
+
+
+def _extract_trading_days(manifest: dict[str, Any]) -> tuple[str, ...]:
+    raw_td = manifest.get("trading_days")
+    if isinstance(raw_td, list) and raw_td:
+        return tuple(sorted(str(d) for d in raw_td))
+    daily_rows = manifest.get("daily_rows")
+    if isinstance(daily_rows, dict) and daily_rows:
+        return tuple(sorted(str(d) for d, cnt in daily_rows.items() if isinstance(cnt, (int, float)) and cnt > 0))
+    return ()
+
+
+def _format_yyyymmdd(key: str) -> str | None:
+    s = str(key).strip()
+    if len(s) == 8 and s.isdigit():
+        return f"{s[:4]}-{s[4:6]}-{s[6:8]}"
+    if len(s) == 10 and s[4] == "-" and s[7] == "-":
+        return s
+    return None
 
 
 def sdk_is_available() -> bool:
@@ -83,6 +135,10 @@ class FqdbLocalCatalogAdapter:
         labels_path = self.catalog_root / "labels.json"
         return _load_json(labels_path) if labels_path.is_file() else {}
 
+    def _root_index(self) -> dict[str, Any]:
+        index_path = self.catalog_root / "index.json"
+        return _load_json(index_path) if index_path.is_file() else {}
+
     def list_dataset_ids(self) -> list[str]:
         index_path = self.catalog_root / "index.json"
         if not index_path.is_file():
@@ -90,6 +146,7 @@ class FqdbLocalCatalogAdapter:
         root_index = _load_json(index_path)
         datasets: list[str] = []
         raw_datasets = root_index.get("datasets")
+
         def _norm_ds(raw: str) -> str:
             s = raw.strip("/")
             if s.endswith("/index.json"):
@@ -147,75 +204,128 @@ class FqdbLocalCatalogAdapter:
                 return candidate
         return self.data_root / rel_file
 
+    def _build_package_from_manifest(
+        self,
+        dataset_id: str,
+        manifest: dict[str, Any],
+        *,
+        period_id: str,
+        rel_file: str | None,
+        ds_period_kind: str | None = None,
+    ) -> PeriodPackage:
+        rows = manifest.get("rows")
+        trading_days = _extract_trading_days(manifest)
+        is_declared_empty = (rows == 0) or (manifest.get("empty") is True)
+        local_path = self._resolve_local_parquet(dataset_id, rel_file)
+        is_available = bool(local_path and local_path.is_file())
+        start_d = manifest.get("start_date") or (trading_days[0] if trading_days else None)
+        end_d = manifest.get("end_date") or (trading_days[-1] if trading_days else None)
+        return PeriodPackage(
+            dataset_id=dataset_id,
+            period=period_id,
+            period_kind=_infer_period_kind(period_id, manifest.get("period_kind") or ds_period_kind),
+            start_date=str(start_d) if start_d else None,
+            end_date=str(end_d) if end_d else None,
+            relative_file=str(rel_file) if rel_file else None,
+            rows=int(rows) if rows is not None else None,
+            complete=bool(manifest.get("complete", True)),
+            trading_days=trading_days,
+            local_path=local_path,
+            is_available=is_available,
+            is_declared_empty=is_declared_empty,
+        )
+
     def list_periods(self, dataset_id: str) -> list[PeriodPackage]:
         dataset_id = dataset_id.strip("/")
         if dataset_id in self._period_cache:
             return self._period_cache[dataset_id]
         ds_dir = self._dataset_dir(dataset_id)
         ds_index = _load_json(ds_dir / "index.json")
+        ds_period_kind = ds_index.get("period_kind")
         raw_periods = ds_index.get("periods") or ds_index.get("packages") or ds_index.get("entries") or []
         packages: list[PeriodPackage] = []
+        seen_periods: set[str] = set()
+
+        # 1. Explicit periods/packages declared in dataset index.json
         for entry in raw_periods:
             if isinstance(entry, str):
                 manifest_path = ds_dir / entry
                 manifest = _load_json(manifest_path) if manifest_path.is_file() else {"file": entry}
-                period_id = Path(entry).stem.replace(".parquet", "")
+                period_id = Path(entry).name.replace(".parquet.json", "").replace(".parquet", "")
+                rel_file = manifest.get("file") or manifest.get("parquet") or manifest.get("path")
+                if not rel_file and entry.endswith(".parquet.json"):
+                    rel_file = f"{dataset_id}/{entry[:-5]}"
             elif isinstance(entry, dict):
                 manifest_rel = entry.get("manifest")
                 manifest = dict(entry)
                 if manifest_rel and (ds_dir / manifest_rel).is_file():
                     manifest = {**_load_json(ds_dir / manifest_rel), **manifest}
                 period_id = str(entry.get("period") or entry.get("id") or manifest.get("period") or "")
+                rel_file = manifest.get("file") or manifest.get("parquet") or manifest.get("path")
             else:
                 continue
-
-            rel_file = manifest.get("file") or manifest.get("parquet") or manifest.get("path")
-            rows = manifest.get("rows")
-            trading_days = tuple(str(d) for d in (manifest.get("trading_days") or []))
-            is_declared_empty = (rows == 0) or (manifest.get("empty") is True)
-            local_path = self._resolve_local_parquet(dataset_id, rel_file)
-            is_available = bool(local_path and local_path.is_file())
-            start_d = manifest.get("start_date") or (trading_days[0] if trading_days else None)
-            end_d = manifest.get("end_date") or (trading_days[-1] if trading_days else None)
-            packages.append(
-                PeriodPackage(
-                    dataset_id=dataset_id,
-                    period=period_id,
-                    period_kind=str(manifest.get("period_kind") or ds_index.get("period_kind") or "period"),
-                    start_date=str(start_d) if start_d else None,
-                    end_date=str(end_d) if end_d else None,
-                    relative_file=str(rel_file) if rel_file else None,
-                    rows=int(rows) if rows is not None else None,
-                    complete=bool(manifest.get("complete", True)),
-                    trading_days=trading_days,
-                    local_path=local_path,
-                    is_available=is_available,
-                    is_declared_empty=is_declared_empty,
-                )
+            pkg = self._build_package_from_manifest(
+                dataset_id, manifest, period_id=period_id, rel_file=rel_file, ds_period_kind=ds_period_kind
             )
+            packages.append(pkg)
+            if period_id:
+                seen_periods.add(period_id)
+
+        # 2. FQDB Catalog v6 real layout: root index.json["packages"] + recursive *.parquet.json under ds_dir
         if not packages:
-            for meta_file in sorted(ds_dir.glob("*.parquet.json")):
-                manifest = _load_json(meta_file)
-                rel_file = manifest.get("file") or meta_file.name[:-5]
-                rows = manifest.get("rows")
-                trading_days = tuple(str(d) for d in (manifest.get("trading_days") or []))
-                local_path = self._resolve_local_parquet(dataset_id, rel_file)
+            root_pkgs = self._root_index().get("packages") or []
+            prefix = f"{dataset_id}/"
+            manifest_rels: list[str] = [
+                str(p).strip("/") for p in root_pkgs if isinstance(p, str) and str(p).strip("/").startswith(prefix)
+            ]
+            if not manifest_rels:
+                manifest_rels = [
+                    p.relative_to(self.catalog_root).as_posix()
+                    for p in sorted(ds_dir.rglob("*.parquet.json"))
+                ]
+            for rel_manifest in sorted(set(manifest_rels)):
+                meta_path = self.catalog_root / rel_manifest
+                if not meta_path.is_file():
+                    continue
+                manifest = _load_json(meta_path)
+                rel_file = manifest.get("file") or (
+                    rel_manifest[:-5] if rel_manifest.endswith(".json") else rel_manifest
+                )
+                period_id = str(
+                    manifest.get("period") or meta_path.name.replace(".parquet.json", "").replace(".parquet", "")
+                )
+                pkg = self._build_package_from_manifest(
+                    dataset_id, manifest, period_id=period_id, rel_file=rel_file, ds_period_kind=ds_period_kind
+                )
+                packages.append(pkg)
+                if period_id:
+                    seen_periods.add(period_id)
+
+        # 3. FQDB Catalog v6 period_states: state == 0 means declared empty / no-increment date
+        period_states = ds_index.get("period_states")
+        if isinstance(period_states, dict):
+            for p_key, state in sorted(period_states.items()):
+                if state != 0 or str(p_key) in seen_periods:
+                    continue
+                iso_d = _format_yyyymmdd(str(p_key))
                 packages.append(
                     PeriodPackage(
                         dataset_id=dataset_id,
-                        period=str(manifest.get("period") or meta_file.name.replace(".parquet.json", "")),
-                        period_kind=str(manifest.get("period_kind") or ds_index.get("period_kind") or "period"),
-                        start_date=manifest.get("start_date") or (trading_days[0] if trading_days else None),
-                        end_date=manifest.get("end_date") or (trading_days[-1] if trading_days else None),
-                        relative_file=str(rel_file),
-                        rows=int(rows) if rows is not None else None,
-                        complete=bool(manifest.get("complete", True)),
-                        trading_days=trading_days,
-                        local_path=local_path,
-                        is_available=bool(local_path and local_path.is_file()),
-                        is_declared_empty=(rows == 0) or (manifest.get("empty") is True),
+                        period=str(p_key),
+                        period_kind=_infer_period_kind(str(p_key)),
+                        start_date=iso_d,
+                        end_date=iso_d,
+                        relative_file=None,
+                        rows=0,
+                        complete=True,
+                        trading_days=(),
+                        local_path=None,
+                        is_available=False,
+                        is_declared_empty=True,
                     )
                 )
+                seen_periods.add(str(p_key))
+
         self._period_cache[dataset_id] = packages
         return packages
 
@@ -233,7 +343,7 @@ class FqdbLocalCatalogAdapter:
         ds_index = _load_json(ds_dir / "index.json")
         schema_path = ds_dir / "schema.json"
         schema_doc = _load_json(schema_path) if schema_path.is_file() else {}
-        root_index = _load_json(self.catalog_root / "index.json")
+        root_index = self._root_index()
         schema_version = int(root_index.get("schema_version") or ds_index.get("schema_version") or 6)
 
         parts = dataset_id.split("/")
@@ -248,11 +358,36 @@ class FqdbLocalCatalogAdapter:
         elif not isinstance(raw_fields, dict):
             raw_fields = {name: {"type": "unknown"} for name in (ds_index.get("fields") or [])}
 
-        groups = {
-            k: (v.get("label", k) if isinstance(v, dict) else str(v))
-            for k, v in (schema_doc.get("groups") or {}).items()
-        }
-        axes = infer_dataset_axes(dataset_id, list(raw_fields.keys()), frequency)
+        groups = _flatten_groups(schema_doc.get("groups"))
+
+        # Respect explicit nullable axes and kind declared in FQDB dataset index.json
+        inst_kw = ds_index["instrument_column"] if "instrument_column" in ds_index else AUTO_AXIS
+        time_kw = AUTO_AXIS
+        date_kw = AUTO_AXIS
+        if "time_column" in ds_index:
+            tc = ds_index["time_column"]
+            if tc is None:
+                time_kw = None
+                date_kw = None
+            elif str(tc) in raw_fields:
+                if str(tc) in ("timestamp", "datetime", "bar_time", "trade_time"):
+                    time_kw = str(tc)
+                else:
+                    date_kw = str(tc)
+        kind = str(ds_index.get("kind") or "").strip().lower()
+        is_event_kw = True if kind == "event" else None
+        is_fin_kw = True if kind == "financial" else None
+
+        axes = infer_dataset_axes(
+            dataset_id,
+            list(raw_fields.keys()),
+            frequency,
+            instrument_column=inst_kw,
+            time_column=time_kw,
+            date_column=date_kw,
+            is_event=is_event_kw,
+            is_financial=is_fin_kw,
+        )
 
         fields: list[FieldMetadata] = []
         for name, meta in raw_fields.items():
@@ -286,9 +421,17 @@ class FqdbLocalCatalogAdapter:
         starts = [p.start_date for p in periods if p.start_date]
         ends = [p.end_date for p in periods if p.end_date]
 
+        provided_range = ds_index.get("provided_range")
+        if isinstance(provided_range, dict):
+            if provided_range.get("start_date") and not starts:
+                starts.append(str(provided_range["start_date"]))
+            if provided_range.get("end_date") and not ends:
+                ends.append(str(provided_range["end_date"]))
+
         labels = self._labels()
         title = str(
             ds_index.get("title")
+            or ds_index.get("name")
             or schema_doc.get("title")
             or labels.get(dataset_id)
             or dataset_id
@@ -367,34 +510,6 @@ class FqdbLocalCatalogAdapter:
             if not pkg.is_declared_empty and pkg.is_available and pkg.local_path is not None
         ]
 
-    @staticmethod
-    def _post_filter(
-        df: pd.DataFrame,
-        dataset: DatasetMetadata,
-        *,
-        instruments: list[str] | None,
-        date_filter_col: str | None,
-        start_date: str | None,
-        end_date: str | None,
-    ) -> pd.DataFrame:
-        if df.empty:
-            return df
-        if dataset.instrument_column and instruments and dataset.instrument_column in df.columns:
-            inst_set = {str(x) for x in instruments}
-            mask = df[dataset.instrument_column].astype(str).isin(inst_set)
-            if not bool(mask.all()):
-                df = df.loc[mask]
-        if date_filter_col and date_filter_col in df.columns and (start_date or end_date):
-            date_strs = pd.to_datetime(df[date_filter_col]).dt.strftime("%Y-%m-%d")
-            mask = pd.Series(True, index=df.index)
-            if start_date:
-                mask &= date_strs >= start_date
-            if end_date:
-                mask &= date_strs <= end_date
-            if not bool(mask.all()):
-                df = df.loc[mask]
-        return df.reset_index(drop=True)
-
     def read_range(
         self,
         dataset: DatasetMetadata,
@@ -408,23 +523,8 @@ class FqdbLocalCatalogAdapter:
         if not files:
             empty_cols = list(columns) if columns else [f.name for f in dataset.fields]
             return pd.DataFrame(columns=empty_cols)
-
-        date_filter_col = (dataset.date_column or dataset.time_column) if (dataset.has_time_axis and not dataset.is_financial) else None
         try:
             arrow_ds = ds.dataset([str(p) for p in files], format="parquet")
-            schema = arrow_ds.schema
-            proj_cols = [c for c in columns if c in schema.names] if columns else None
-            filter_expr = build_arrow_filter_expression(
-                schema,
-                instrument_col=dataset.instrument_column,
-                instruments=instruments,
-                date_col=date_filter_col,
-                start_date=start_date,
-                end_date=end_date,
-            )
-            table = arrow_ds.to_table(columns=proj_cols, filter=filter_expr)
-        except FactorPoolComputeError:
-            raise
         except Exception as exc:
             raise FactorPoolComputeError(
                 ErrorCode.DATA_READ_ERROR,
@@ -432,17 +532,11 @@ class FqdbLocalCatalogAdapter:
                 dataset=dataset.dataset_id,
                 hint=f"请校验本地 Parquet 文件完整性。底层错误: {exc}",
             ) from exc
-
-        if table.num_rows == 0:
-            empty_cols = proj_cols or [f.name for f in dataset.fields]
-            return pd.DataFrame(columns=empty_cols)
-
-        df = table.to_pandas()
-        return self._post_filter(
-            df,
+        return read_arrow_dataset_range(
+            arrow_ds,
             dataset,
+            columns=columns,
             instruments=instruments,
-            date_filter_col=date_filter_col,
             start_date=start_date,
             end_date=end_date,
         )
@@ -460,39 +554,8 @@ class FqdbLocalCatalogAdapter:
         files = self._select_period_files(dataset, start_date=start_date, end_date=end_date)
         if not files:
             return
-        date_filter_col = (dataset.date_column or dataset.time_column) if (dataset.has_time_axis and not dataset.is_financial) else None
         try:
             arrow_ds = ds.dataset([str(p) for p in files], format="parquet")
-            schema = arrow_ds.schema
-            proj_cols = [c for c in columns if c in schema.names] if columns else None
-            filter_expr = build_arrow_filter_expression(
-                schema,
-                instrument_col=dataset.instrument_column,
-                instruments=instruments,
-                date_col=date_filter_col,
-                start_date=start_date,
-                end_date=end_date,
-            )
-            scanner = arrow_ds.scanner(
-                columns=proj_cols,
-                filter=filter_expr,
-                batch_size=max(1, batch_size),
-            )
-            for batch in scanner.to_batches():
-                if batch.num_rows == 0:
-                    continue
-                df = self._post_filter(
-                    batch.to_pandas(),
-                    dataset,
-                    instruments=instruments,
-                    date_filter_col=date_filter_col,
-                    start_date=start_date,
-                    end_date=end_date,
-                )
-                if not df.empty:
-                    yield df
-        except FactorPoolComputeError:
-            raise
         except Exception as exc:
             raise FactorPoolComputeError(
                 ErrorCode.DATA_READ_ERROR,
@@ -500,6 +563,15 @@ class FqdbLocalCatalogAdapter:
                 dataset=dataset.dataset_id,
                 hint=str(exc),
             ) from exc
+        yield from iter_arrow_dataset_batches(
+            arrow_ds,
+            dataset,
+            columns=columns,
+            instruments=instruments,
+            start_date=start_date,
+            end_date=end_date,
+            batch_size=batch_size,
+        )
 
 
 class FqdbSdkAdapter:
@@ -572,10 +644,7 @@ class FqdbSdkAdapter:
         if isinstance(raw_fields, list):
             raw_fields = {f["name"]: f for f in raw_fields if isinstance(f, dict) and "name" in f}
         axes = infer_dataset_axes(dataset_id, list(raw_fields.keys()), frequency)
-        groups = {
-            k: (v.get("label", k) if isinstance(v, dict) else str(v))
-            for k, v in (schema.get("groups") or {}).items()
-        }
+        groups = _flatten_groups(schema.get("groups"))
         fields: list[FieldMetadata] = []
         for name, meta in raw_fields.items():
             meta_dict = meta if isinstance(meta, dict) else {"type": str(meta)}

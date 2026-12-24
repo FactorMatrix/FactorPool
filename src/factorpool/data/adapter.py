@@ -52,6 +52,7 @@ class ParquetDatasetConfig:
     is_event: bool | None = None
     is_intraday: bool | None = None
     partitioning: str | None = "hive"
+    date_encoding: str | None = None
     field_semantics: dict[str, FieldSemantics | str] = field(default_factory=dict)
     field_descriptions: dict[str, str] = field(default_factory=dict)
     field_units: dict[str, str] = field(default_factory=dict)
@@ -91,6 +92,7 @@ class DatasetMetadata:
     available: bool = True
     source_uri: str | None = None
     groups: dict[str, str] = field(default_factory=dict)
+    date_encoding: str | None = None
 
     @property
     def field_map(self) -> dict[str, FieldMetadata]:
