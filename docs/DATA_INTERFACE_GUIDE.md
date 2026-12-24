@@ -145,3 +145,21 @@ result = compute_factor(
 - **严格禁止猜测未知财务语义**：未显式配置或无法从 Schema 唯一确定的财务字段标记为 `unknown`，请求 `_ttm`/`_mrq` 等财务口径时明确报错 `UNSUPPORTED_FIELD_SEMANTICS`。
 - **不强制导入 PostgreSQL**：原始 Parquet 可直接通过 `DataReader`、`ComputeEngine` 与 `FactorComputeEngine` 参与计算与输出；PostgreSQL 高性能计算矩阵与 Redis 缓存按需保留，用于大规模因子矩阵加速。
 - **有界内存流式计算**：长周期分钟级全市场计算应启用 `chunk_days` + `output_parquet_path` + `collect_in_memory=False`，避免历史因子矩阵在内存中累积。
+
+## 6. 统一 C++20 高性能回测内核 (`factorpool.backtest` / `src/native/sim_engine.cpp`)
+FactorPool 的全部回测数值计算统一由 C++20 原生内核 `factorpool._factorpool_native` 执行，Python 侧 (`src/factorpool/backtest.py` 与 `src/factorpool/multi_freq_engine.py`) 仅负责数据加载、配置校验、任务编排与结果封装。
+
+### 核心接口
+- `compute_returns(...)` -> `sim_compute_returns`：统一日频/分钟收益率计算。
+  - 日频模式严格强制 `close[t] / prev_close[t] - 1`（双浮点顺序），缺失 `prev_close` 时直接报错，严禁静默退化为 `close[t] / close[t-1] - 1`；保留 `volume-zero-v1` 停牌/无成交口径（存续期内确认零量零额记 `0.0`，未知缺失保持 `NaN`）。
+  - 分钟/盘中模式支持按交易所真实交易日（含午休、跨午夜及周五夜盘归入周一）自动衔接：每个交易日首根有效 Bar 采用日频 `prev_close[t]`，同交易日后续 Bar 采用 `close[t,k] / close[t,k-1] - 1`，满足日内连乘一致性 $\prod (1 + R_{\text{min}}) - 1 = \text{close}_{\text{day}} / \text{prev\_close}_{\text{day}} - 1$，并支持跨块状态接续 (`carry_last_close` / `carry_last_day_id`)。
+- `aggregate_returns(...)` -> `sim_aggregate_returns`：自定义聚合周期收益率统一采用复利连乘 $\prod (1 + R_{\text{base}}) - 1$。
+- `prepare_market(...)` -> `sim_prepare_market`：构造只读共享的 C++ `SimMarket` 句柄，支持单次构建后跨多因子与多参数扫描复用。
+- `simulate(...)` / `simulate_batch(...)` -> `sim_run` / `sim_run_batch`：单因子回测与释放 GIL 的多线程批量并行回测。
+- `SimulationSession` -> `sim_session_create` / `sim_session_step` / `sim_session_finalize`：有界内存流式分块回测会话，分块结果与一次性全量计算严格一致。
+
+### 统一业务语义
+- **Delay（全频率统一 Bar 延迟，默认 `0`）**：在 Bar `t` 收盘发布的信号于 `t + delay` 收盘生效，首次获取 `R[t + delay + 1]` 收益（`delay=0` 对应 `R[t+1]`，`delay=1` 对应 `R[t+2]`，`delay=5` 对应 `R[t+6]`）。
+- **Decay（沿用旧版 C++ 正式语义，默认 `0`）**：`decay=0` 或 `decay=1` 不执行衰减；`decay=d (d >= 2)` 直接复用 C++ `BrainTemporal("ts_decay_linear", period=d)`（权重从旧到新为 `1, 2, ..., d` 归一化）。仅在**实际因子发布序列**上推进窗口，未发布 Bar 不推进衰减；禁止负数、浮点数及非整数参数。
+- **权重截断与持仓漂移**：单标的截断 `[-truncation, truncation]` 后**不再重新归一化**，保留未用满的总敞口并记录 `gross_exposure` 与 `net_exposure`；持仓按 `1 + r` 实时漂移，换手率按漂移后权重计算，未发布新因子时不调仓；动态退市/缺失收益的存续持仓保持既有净值不变，不污染组合净值。
+- **绩效口径**：全频率统一采用 **Compound NAV（复利净值）** 口径，分钟级 Bar 收益先按交易日复利聚合为日收益序列后再年化计算 Sharpe、Fitness、CAGR、年化波动率与最大回撤。
