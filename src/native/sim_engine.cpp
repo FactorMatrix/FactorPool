@@ -230,16 +230,25 @@ struct Int64_2DView {
   }
 };
 
+PyObject* make_1d_array_fallback(PyObject* bytes_obj, const char* np_dtype, const char* py_typecode) {
+  Owned numpy{PyImport_ImportModule("numpy")};
+  if (numpy.p) {
+    Owned arr{PyObject_CallMethod(numpy.p, "frombuffer", "Os", bytes_obj, np_dtype)};
+    if (!arr.p) throw std::runtime_error("Unable to construct 1D numpy array");
+    return PyObject_CallMethod(arr.p, "copy", nullptr);
+  }
+  PyErr_Clear();
+  Owned array_mod{PyImport_ImportModule("array")};
+  if (!array_mod.p) throw std::runtime_error("Unable to import stdlib array");
+  return PyObject_CallMethod(array_mod.p, "array", "sO", py_typecode, bytes_obj);
+}
+
 PyObject* make_numpy_1d_float64(const std::vector<double>& vec) {
   Owned bytes{PyBytes_FromStringAndSize(
       reinterpret_cast<const char*>(vec.data()),
       static_cast<Py_ssize_t>(vec.size() * sizeof(double)))};
   if (!bytes.p) throw std::bad_alloc();
-  Owned numpy{PyImport_ImportModule("numpy")};
-  if (!numpy.p) throw std::runtime_error("NumPy is required");
-  Owned arr{PyObject_CallMethod(numpy.p, "frombuffer", "Os", bytes.p, "float64")};
-  if (!arr.p) throw std::runtime_error("Unable to construct 1D float64 array");
-  return PyObject_CallMethod(arr.p, "copy", nullptr);
+  return make_1d_array_fallback(bytes.p, "float64", "d");
 }
 
 PyObject* make_numpy_1d_int64(const std::vector<std::int64_t>& vec) {
@@ -247,11 +256,7 @@ PyObject* make_numpy_1d_int64(const std::vector<std::int64_t>& vec) {
       reinterpret_cast<const char*>(vec.data()),
       static_cast<Py_ssize_t>(vec.size() * sizeof(std::int64_t)))};
   if (!bytes.p) throw std::bad_alloc();
-  Owned numpy{PyImport_ImportModule("numpy")};
-  if (!numpy.p) throw std::runtime_error("NumPy is required");
-  Owned arr{PyObject_CallMethod(numpy.p, "frombuffer", "Os", bytes.p, "int64")};
-  if (!arr.p) throw std::runtime_error("Unable to construct 1D int64 array");
-  return PyObject_CallMethod(arr.p, "copy", nullptr);
+  return make_1d_array_fallback(bytes.p, "int64", "q");
 }
 
 PyObject* make_numpy_1d_uint8(const std::vector<std::uint8_t>& vec) {
@@ -259,11 +264,7 @@ PyObject* make_numpy_1d_uint8(const std::vector<std::uint8_t>& vec) {
       reinterpret_cast<const char*>(vec.data()),
       static_cast<Py_ssize_t>(vec.size()))};
   if (!bytes.p) throw std::bad_alloc();
-  Owned numpy{PyImport_ImportModule("numpy")};
-  if (!numpy.p) throw std::runtime_error("NumPy is required");
-  Owned arr{PyObject_CallMethod(numpy.p, "frombuffer", "Os", bytes.p, "uint8")};
-  if (!arr.p) throw std::runtime_error("Unable to construct 1D uint8 array");
-  return PyObject_CallMethod(arr.p, "copy", nullptr);
+  return make_1d_array_fallback(bytes.p, "uint8", "B");
 }
 
 PyObject* make_numpy_2d_typed(PyObject* bytes_obj, std::size_t rows, std::size_t cols, const char* dtype) {
@@ -2143,6 +2144,102 @@ PyObject* sim_run_batch(PyObject*, PyObject* args, PyObject* kwargs) {
         sessions[i]->step_chunk(
             market.returns_data(), market.valid_mask_data(), market.day_ids_data(),
             items[i].fac.data, items[i].pub.data, items[i].sig.data, market.n_times);
+      }, /*dynamic=*/true);
+    } catch (...) {
+      PyEval_RestoreThread(thread);
+      throw;
+    }
+    PyEval_RestoreThread(thread);
+
+    Owned out_list{PyList_New(static_cast<Py_ssize_t>(count))};
+    if (!out_list.p) throw std::bad_alloc();
+    for (std::size_t i = 0; i < count; ++i) {
+      PyList_SET_ITEM(out_list.p, static_cast<Py_ssize_t>(i), sessions[i]->finalize_to_python());
+    }
+    return Py_NewRef(out_list.p);
+  } catch (const std::bad_alloc&) {
+    return PyErr_NoMemory();
+  } catch (const std::exception& e) {
+    if (!PyErr_Occurred()) PyErr_SetString(PyExc_ValueError, e.what());
+    return nullptr;
+  }
+}
+
+// ---------------------------------------------------------------------------
+// 7. Direct C++20 Buffer Entry Points (zero NumPy/Python buffer overhead)
+// ---------------------------------------------------------------------------
+
+PyObject* fp_sim_run_buffers(
+    const double* returns_data,
+    const std::uint8_t* valid_mask_data,
+    const std::int64_t* day_ids_data,
+    std::size_t n_times,
+    std::size_t n_symbols,
+    const double* factor_data,
+    const std::uint8_t* published_mask_data,
+    const std::uint8_t* signal_mask_data,
+    PyObject* cfg_obj) {
+  try {
+    SimConfig cfg = parse_config(cfg_obj);
+    SimSession session(n_symbols, std::move(cfg));
+    std::vector<std::uint8_t> default_pub;
+    if (!published_mask_data) {
+      default_pub.assign(n_times, 1);
+      published_mask_data = default_pub.data();
+    }
+    if (!signal_mask_data) {
+      if (default_pub.empty()) default_pub.assign(n_times, 1);
+      signal_mask_data = default_pub.data();
+    }
+    PyThreadState* thread = PyEval_SaveThread();
+    try {
+      session.step_chunk(
+          returns_data, valid_mask_data, day_ids_data,
+          factor_data, published_mask_data, signal_mask_data, n_times);
+    } catch (...) {
+      PyEval_RestoreThread(thread);
+      throw;
+    }
+    PyEval_RestoreThread(thread);
+    return session.finalize_to_python();
+  } catch (const std::bad_alloc&) {
+    return PyErr_NoMemory();
+  } catch (const std::exception& e) {
+    if (!PyErr_Occurred()) PyErr_SetString(PyExc_ValueError, e.what());
+    return nullptr;
+  }
+}
+
+PyObject* fp_sim_run_buffers_batch(
+    const double* returns_data,
+    const std::uint8_t* valid_mask_data,
+    const std::int64_t* day_ids_data,
+    std::size_t n_times,
+    std::size_t n_symbols,
+    const std::vector<std::pair<const double*, PyObject*>>& items,
+    const std::uint8_t* published_mask_data,
+    const std::uint8_t* signal_mask_data) {
+  try {
+    const std::size_t count = items.size();
+    std::vector<std::unique_ptr<SimSession>> sessions(count);
+    for (std::size_t i = 0; i < count; ++i) {
+      sessions[i] = std::make_unique<SimSession>(n_symbols, parse_config(items[i].second));
+    }
+    std::vector<std::uint8_t> default_pub;
+    if (!published_mask_data) {
+      default_pub.assign(n_times, 1);
+      published_mask_data = default_pub.data();
+    }
+    if (!signal_mask_data) {
+      if (default_pub.empty()) default_pub.assign(n_times, 1);
+      signal_mask_data = default_pub.data();
+    }
+    PyThreadState* thread = PyEval_SaveThread();
+    try {
+      parallel_for(count, n_times * n_symbols, [&](std::size_t i) {
+        sessions[i]->step_chunk(
+            returns_data, valid_mask_data, day_ids_data,
+            items[i].first, published_mask_data, signal_mask_data, n_times);
       }, /*dynamic=*/true);
     } catch (...) {
       PyEval_RestoreThread(thread);
