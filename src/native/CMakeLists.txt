@@ -20,6 +20,10 @@ Python3_add_library(_factorpool_native MODULE
   brain_cross.cpp
   calendar_window.cpp
   sim_engine.cpp
+  data/native_store.cpp
+  data/parquet_reader.cpp
+  data/redis_cache.cpp
+  compute/compute_graph.cpp
 )
 target_link_libraries(_factorpool_native PRIVATE Threads::Threads factorpool_market_core)
 target_compile_options(_factorpool_native PRIVATE -O3 -Wall -Wextra -Wpedantic)
@@ -41,5 +45,5 @@ if(FT_ROOT AND FT_BUILD)
     "${FT_ROOT}/engine-core-cpp/mods/sys_indicator/src/batch_program")
   target_link_libraries(_factorpool_operators PRIVATE
     "${FT_BUILD}/native/abi/libfactortrader_c.so" Threads::Threads factorpool_market_core)
-  target_compile_options(_factorpool_operators PRIVATE -Wall -Wextra -Wpedantic)
+  target_compile_options(_factorpool_operators PRIVATE -O3 -Wall -Wextra -Wpedantic)
 endif()

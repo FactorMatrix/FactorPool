@@ -3,9 +3,9 @@
 
 Compiles module.cpp + analysis/statistics/portfolios/decay/research_input/
 alpha_targets/series_transforms + unified_ops/brain_temporal/brain_cross/
-calendar_window + sim_engine + data/native_store + compute/compute_graph +
-market/market.cpp into src/factorpool/_factorpool_native<EXT_SUFFIX> and
-_factorpool_market<EXT_SUFFIX>.
+calendar_window + sim_engine + data/{native_store,parquet_reader,redis_cache} +
+compute/compute_graph + market/market.cpp into src/factorpool/_factorpool_native<EXT_SUFFIX>
+and _factorpool_market<EXT_SUFFIX>.
 """
 from __future__ import annotations
 
@@ -34,6 +34,8 @@ SOURCES = [
     "calendar_window.cpp",
     "sim_engine.cpp",
     "data/native_store.cpp",
+    "data/parquet_reader.cpp",
+    "data/redis_cache.cpp",
     "compute/compute_graph.cpp",
     "market/market.cpp",
 ]
