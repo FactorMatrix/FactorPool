@@ -1,156 +1,237 @@
-"""Authoritative immutable snapshot reads and original-block integrity checks."""
-import os
+"""Authoritative PostgreSQL relational long-table market reads & COPY bulk writes.
 
-from factorpool.data_client.contract import (CACHE_VERSION, FIELDS, SERVED_FIELDS,
-                                            decode_block, market_field, validate_snapshot)
+Replaces legacy bytea matrix block storage (`market_matrix_blocks`, `cn_stock_daily_bar` bytea,
+`cn_stock_daily_return`, `cn_stock_daily_adj_factor`). Derived series (returns, dynamic forward
+adjustments) are computed on-the-fly in C++20 rather than persisted in PostgreSQL.
+"""
+from __future__ import annotations
+
+import json
+import math
+import os
+from typing import Any, Iterable, Sequence
+
 from . import transaction
-from ..market_store import (STORAGE_FORMAT, _existing_index, checked_block,
-                           checked_catalog, decode_field, field_table)
+
+LONG_TABLE_STORAGE_FORMAT = "long-table-v2"
+
+DAILY_BAR_COLUMNS = (
+    "trade_date",
+    "symbol",
+    "open",
+    "high",
+    "low",
+    "close",
+    "prev_close",
+    "volume",
+    "amount",
+    "adj_factor",
+    "is_suspended",
+)
+
+NUMERIC_BAR_FIELDS = ("open", "high", "low", "close", "prev_close", "volume", "amount", "adj_factor")
 
 
 class MarketSnapshotNotFound(LookupError):
     pass
 
 
+def _copy_escape(value: Any) -> str:
+    if value is None:
+        return r"\N"
+    if isinstance(value, bool):
+        return "t" if value else "f"
+    if isinstance(value, float):
+        if math.isnan(value) or math.isinf(value):
+            return r"\N"
+        return repr(value)
+    text = str(value)
+    return text.replace("\\", "\\\\").replace("\t", "\\t").replace("\n", "\\n").replace("\r", "\\r")
+
+
 class PostgresMarketSource:
-    def __init__(self, connection=None, *, verify_reads=True):
+    """Reads and bulk-writes relational long-table market bars without NumPy/Pandas."""
+
+    def __init__(self, connection=None, *, verify_reads: bool = True):
         self.connection = connection
         self.verify_reads = verify_reads
-        self.stats = dict(pg_blocks=0, pg_snapshots=0)
+        self.stats = dict(pg_queries=0, pg_rows=0, pg_snapshots=0)
 
-    def validate(self, check_prepared=None):
-        """Check published market bytes once, read-only, before serving RPCs."""
+    def validate(self, check_prepared=None) -> dict[str, int]:
+        """Verify published long-table market snapshots are readable."""
         with transaction(self.connection, readonly=True) as conn:
             if conn.execute("SELECT to_regclass('public.market_snapshots')").fetchone()[0] is None:
-                return dict(snapshots=0, original_blocks=0, field_blocks=0)
-            identities = conn.execute("SELECT id FROM market_snapshots WHERE manifest->>'storage_format'=%s ORDER BY id",
-                                      (STORAGE_FORMAT,)).fetchall()
-        verifier = PostgresMarketSource(self.connection, verify_reads=True)
-        counts = dict(snapshots=0, original_blocks=0, field_blocks=0)
+                return dict(snapshots=0, rows=0)
+            identities = conn.execute(
+                "SELECT id FROM market_snapshots WHERE manifest->>'storage_format'=%s ORDER BY id",
+                (LONG_TABLE_STORAGE_FORMAT,),
+            ).fetchall()
+        counts = dict(snapshots=0, rows=0)
         for (identity,) in identities:
-            snapshot = verifier.snapshot(identity)
-            catalog = checked_catalog(snapshot)
-            expected = {(field, block['start_index']):
-                        (block['row_count'], descriptor['dtype'], descriptor['sha256'])
-                        for block in snapshot['field_blocks']
-                        for field, descriptor in block['fields'].items()}
+            snap = self.snapshot(identity)
             with transaction(self.connection, readonly=True) as conn:
-                if _existing_index(conn, identity, catalog) != expected:
-                    raise ValueError("Stored market fields differ from the published index")
-            for block in snapshot['blocks']:
-                verifier.read_fields(snapshot, block, tuple(catalog))
-                counts['field_blocks'] += len(catalog)
+                row_count = conn.execute(
+                    "SELECT count(*) FROM cn_stock_daily_bar WHERE snapshot_id=%s",
+                    (identity,),
+                ).fetchone()[0]
+            counts["snapshots"] += 1
+            counts["rows"] += int(row_count)
             if check_prepared is not None:
-                check_prepared(snapshot)
-            counts['snapshots'] += 1
+                check_prepared(snap)
         return counts
 
-    def snapshot(self, snapshot_id=None):
+    def snapshot(self, snapshot_id: str | None = None) -> dict[str, Any]:
         with transaction(self.connection, readonly=True) as conn:
-            query = "SELECT id,manifest,symbols,dates,fields,created_at FROM market_snapshots"
-            args = ()
             if snapshot_id:
-                query += " WHERE id=%s"
-                args = (snapshot_id,)
+                row = conn.execute(
+                    "SELECT id,market,asset_class,freq,manifest,symbols,dates,fields,created_at "
+                    "FROM market_snapshots WHERE id=%s",
+                    (snapshot_id,),
+                ).fetchone()
             else:
-                query += " WHERE manifest->>'storage_format'=%s ORDER BY created_at DESC,id DESC LIMIT 1"
-                args = (STORAGE_FORMAT,)
-            row = conn.execute(query, args).fetchone()
+                row = conn.execute(
+                    "SELECT id,market,asset_class,freq,manifest,symbols,dates,fields,created_at "
+                    "FROM market_snapshots WHERE manifest->>'storage_format'=%s "
+                    "ORDER BY created_at DESC,id DESC LIMIT 1",
+                    (LONG_TABLE_STORAGE_FORMAT,),
+                ).fetchone()
             if row is None:
                 raise MarketSnapshotNotFound("Market snapshot is unavailable; import it explicitly first")
-            identity, manifest, symbols, dates, fields, created = row
-            if manifest.get("storage_format") == STORAGE_FORMAT:
-                indexed = manifest.get("field_blocks")
-                if not isinstance(indexed, list):
-                    raise ValueError("Invalid immutable market field-block index")
-                try:
-                    blocks = [(item["start_index"], item["row_count"], item["sha256"])
-                              for item in indexed]
-                except (TypeError, KeyError) as exc:
-                    raise ValueError("Invalid immutable market field-block index") from exc
-            else:
-                blocks = conn.execute("SELECT start_index,row_count,sha256 FROM market_matrix_blocks WHERE snapshot_id=%s ORDER BY start_index", (identity,)).fetchall()
+            identity, market, asset_class, freq, manifest, symbols, dates, fields, created = row
         self.stats["pg_snapshots"] += 1
-        result = dict(snapshot_id=identity, manifest=manifest, symbols=symbols, dates=dates, fields=fields,
-                      created_at=created.isoformat() if hasattr(created, "isoformat") else str(created),
-                      blocks=[dict(start_index=start, row_count=count, sha256=sha) for start, count, sha in blocks],
-                      cache=dict(version=CACHE_VERSION, codec=os.environ.get("FACTORPOOL_CACHE_CODEC", "raw"),
-                                 chunk_max_bytes=int(os.environ.get("FACTORPOOL_CACHE_CHUNK_MAX_BYTES", "4194304")),
-                                 tile_symbols=int(os.environ.get("FACTORPOOL_CACHE_TILE_SYMBOLS", "1024"))))
-        if manifest.get("storage_format") == STORAGE_FORMAT:
-            result.update(field_catalog=manifest.get("field_catalog"),
-                          field_blocks=manifest.get("field_blocks"))
-            if self.verify_reads:
-                checked_catalog(result)
-                for block in result["blocks"]:
-                    checked_block(result, block)
-        return validate_snapshot(result, snapshot_id) if self.verify_reads else result
+        return {
+            "snapshot_id": identity,
+            "market": market,
+            "asset_class": asset_class,
+            "freq": freq,
+            "manifest": manifest,
+            "symbols": list(symbols),
+            "dates": list(dates),
+            "fields": list(fields),
+            "created_at": created.isoformat() if hasattr(created, "isoformat") else str(created),
+            "storage_format": manifest.get("storage_format", LONG_TABLE_STORAGE_FORMAT),
+            "cache": {
+                "version": os.environ.get("FACTORPOOL_CACHE_VERSION", "v2"),
+                "codec": os.environ.get("FACTORPOOL_CACHE_CODEC", "fpcl-raw"),
+                "chunk_max_bytes": int(os.environ.get("FACTORPOOL_CACHE_CHUNK_MAX_BYTES", "4194304")),
+            },
+        }
 
-    def _staging_block(self, snapshot, block):
-        """Raw market staging is consumed only by explicit field preparation."""
-        if snapshot["manifest"].get("storage_format") == STORAGE_FORMAT:
-            raise ValueError("Field snapshots must be read through typed columns")
+    def write_daily_bars_copy(
+        self,
+        snapshot_id: str,
+        rows: Iterable[Sequence[Any]],
+        *,
+        market: str = "CN",
+        asset_class: str = "EQUITY",
+        freq: str = "1d",
+        manifest: dict[str, Any] | None = None,
+        symbols: Sequence[str] | None = None,
+        dates: Sequence[str] | None = None,
+    ) -> int:
+        """Bulk-write long-table daily bars using PostgreSQL COPY (with INSERT fallback)."""
+        row_list = list(rows)
+        sym_set = sorted({str(r[1]) for r in row_list}) if symbols is None else list(symbols)
+        date_set = sorted({str(r[0]) for r in row_list}) if dates is None else list(dates)
+        snap_manifest = dict(manifest or {})
+        snap_manifest["storage_format"] = LONG_TABLE_STORAGE_FORMAT
+        snap_manifest["row_count"] = len(row_list)
+
+        with transaction(self.connection) as conn:
+            conn.execute(
+                "INSERT INTO market_snapshots(id,market,asset_class,freq,manifest,symbols,dates,fields) "
+                "VALUES(%s,%s,%s,%s,%s,%s,%s,%s) "
+                "ON CONFLICT(id) DO UPDATE SET manifest=excluded.manifest,symbols=excluded.symbols,"
+                "dates=excluded.dates,fields=excluded.fields",
+                (
+                    snapshot_id,
+                    market,
+                    asset_class,
+                    freq,
+                    json.dumps(snap_manifest),
+                    json.dumps(sym_set),
+                    json.dumps(date_set),
+                    json.dumps(list(NUMERIC_BAR_FIELDS)),
+                ),
+            )
+            if not row_list:
+                return 0
+            copy_sql = (
+                "COPY cn_stock_daily_bar("
+                "snapshot_id,trade_date,symbol,open,high,low,close,prev_close,volume,amount,adj_factor,is_suspended"
+                ") FROM STDIN"
+            )
+            if hasattr(conn, "cursor"):
+                cur = conn.cursor()
+                if hasattr(cur, "copy"):
+                    with cur.copy(copy_sql) as copy:
+                        for r in row_list:
+                            line = "\t".join([_copy_escape(snapshot_id)] + [_copy_escape(v) for v in r]) + "\n"
+                            copy.write(line)
+                    self.stats["pg_rows"] += len(row_list)
+                    return len(row_list)
+            # Fallback for drivers/mocks without psycopg3 cursor.copy()
+            insert_sql = (
+                "INSERT INTO cn_stock_daily_bar("
+                "snapshot_id,trade_date,symbol,open,high,low,close,prev_close,volume,amount,adj_factor,is_suspended"
+                ") VALUES(%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s) "
+                "ON CONFLICT(snapshot_id,trade_date,symbol) DO UPDATE SET "
+                "open=excluded.open,high=excluded.high,low=excluded.low,close=excluded.close,"
+                "prev_close=excluded.prev_close,volume=excluded.volume,amount=excluded.amount,"
+                "adj_factor=excluded.adj_factor,is_suspended=excluded.is_suspended"
+            )
+            for r in row_list:
+                conn.execute(insert_sql, (snapshot_id, *r))
+            self.stats["pg_rows"] += len(row_list)
+            return len(row_list)
+
+    def read_long_table_columns(
+        self,
+        snapshot_id: str,
+        *,
+        start_date: str | None = None,
+        end_date: str | None = None,
+        symbols: Sequence[str] | None = None,
+        fields: Sequence[str] | None = None,
+    ) -> dict[str, list[Any]]:
+        """Query relational long-table bars and return pure-Python columnar buffers for C++20 ingestion."""
+        req_fields = tuple(fields) if fields else ("open", "high", "low", "close", "prev_close", "volume", "amount")
+        for f in req_fields:
+            if f not in NUMERIC_BAR_FIELDS and f != "is_suspended":
+                raise ValueError(f"Unsupported daily bar column: {f}")
+
+        cols = ("trade_date", "symbol") + req_fields
+        clauses = ["snapshot_id=%s"]
+        params: list[Any] = [snapshot_id]
+        if start_date is not None:
+            clauses.append("trade_date >= %s")
+            params.append(start_date)
+        if end_date is not None:
+            clauses.append("trade_date <= %s")
+            params.append(end_date)
+        if symbols:
+            clauses.append("symbol = ANY(%s)")
+            params.append(list(symbols))
+
+        sql = (
+            f"SELECT {', '.join(cols)} FROM cn_stock_daily_bar "
+            f"WHERE {' AND '.join(clauses)} ORDER BY trade_date, symbol"
+        )
         with transaction(self.connection, readonly=True) as conn:
-            # bytea stays binary on the wire; text mode hex-encodes every byte.
-            row = conn.execute("SELECT row_count,payload,sha256 FROM market_matrix_blocks WHERE snapshot_id=%s AND start_index=%s",
-                               (snapshot["snapshot_id"], block["start_index"]), binary=True).fetchone()
-        if (row is None or row[0] != block["row_count"]
-                or self.verify_reads and row[2] != block["sha256"]):
-            raise ValueError("Market block index differs from pinned snapshot")
-        self.stats["pg_blocks"] += 1
-        return decode_block(row[1], row[2], row[0], len(snapshot["symbols"]),
-                            snapshot["fields"], verify=self.verify_reads)
+            rows = conn.execute(sql, tuple(params)).fetchall()
 
-    def read_fields(self, snapshot, block, fields):
-        """Fetch precisely the requested immutable fields, preserving their dtype."""
-        fields = tuple(fields)
-        if not fields or len(set(fields)) != len(fields):
-            raise ValueError("Invalid requested market fields")
-        if snapshot["manifest"].get("storage_format") != STORAGE_FORMAT:
-            if any(field not in SERVED_FIELDS for field in fields):
-                raise ValueError("Requested market input was not supplied in this snapshot")
-            original = self._staging_block(snapshot, block)
-            result = {}
-            for field in fields:
-                value = market_field(original, field)
-                value.setflags(write=False)
-                result[field] = value
-            return result
-        catalog = (checked_catalog(snapshot) if self.verify_reads else
-                   snapshot.get("field_catalog", snapshot["manifest"].get("field_catalog")))
-        if not isinstance(catalog, dict):
-            raise ValueError("Invalid market field catalog")
-        if any(field not in catalog for field in fields):
-            raise ValueError("Requested market input was not supplied in this snapshot")
-        indexed = checked_block(snapshot, block) if self.verify_reads else None
-        grouped = {}
-        for field in fields:
-            # SQL identifiers always come from the fixed field ownership rules.
-            grouped.setdefault(field_table(field), []).append(field)
-        found = {}
-        with transaction(self.connection, readonly=True) as conn:
-            for table, requested in grouped.items():
-                rows = conn.execute(
-                    f"SELECT field,row_count,dtype,payload,sha256 FROM {table} "
-                    "WHERE snapshot_id=%s AND start_index=%s AND field=ANY(%s)",
-                    (snapshot["snapshot_id"], block["start_index"], requested), binary=True).fetchall()
-                for field, count, dtype, payload, checksum in rows:
-                    if (field not in requested or field in found or count != block["row_count"]
-                            or self.verify_reads and indexed["fields"].get(field) != dict(dtype=dtype, sha256=checksum)
-                            or dtype != catalog[field]["dtype"]):
-                        raise ValueError("Market field-block metadata differs from pinned snapshot")
-                    found[field] = decode_field(payload, checksum, count, len(snapshot["symbols"]),
-                                                dtype, verify=self.verify_reads)
-        if set(found) != set(fields):
-            raise ValueError("Market field-block is missing from the pinned snapshot")
-        self.stats["pg_blocks"] += 1
-        self.stats["pg_fields"] = self.stats.get("pg_fields", 0) + len(found)
-        return {field: found[field] for field in fields}
+        self.stats["pg_queries"] += 1
+        self.stats["pg_rows"] += len(rows)
 
-    def selected_columns(self, snapshot, initial, stop, columns, *, fields=None):
-        fields = FIELDS if fields is None else tuple(fields)
-        for block in snapshot["blocks"]:
-            if block["start_index"] < stop and block["start_index"] + block["row_count"] > initial:
-                values = self.read_fields(snapshot, block, fields)
-                yield block["start_index"], block["row_count"], {
-                    field: value[:, columns] for field, value in values.items()}
+        out: dict[str, list[Any]] = {c: [] for c in cols}
+        nan = float("nan")
+        for row in rows:
+            out["trade_date"].append(row[0].isoformat() if hasattr(row[0], "isoformat") else str(row[0]))
+            out["symbol"].append(str(row[1]))
+            for idx, field in enumerate(req_fields, start=2):
+                val = row[idx]
+                if field == "is_suspended":
+                    out[field].append(bool(val) if val is not None else False)
+                else:
+                    out[field].append(float(val) if val is not None else nan)
+        return out
