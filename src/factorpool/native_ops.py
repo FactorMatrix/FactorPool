@@ -71,7 +71,9 @@ class NativeOperatorContext:
         self._call_idx: int = 0
         self._time_ns: int = 0
         self._max_window: int = 1
+        self._replay_window_required: int = 1
         self._scope_max_window: dict[str, int] = {}
+        self._step_depths: dict[int, int] = {}
         self._step_degrees: dict[int, int] = {}
         self._step_refs: list[Any] = []
         self._ts_node_degrees: dict[tuple[str, int, str, int], tuple[int, int]] = {}
@@ -84,6 +86,10 @@ class NativeOperatorContext:
     @property
     def max_window(self) -> int:
         return self._max_window
+
+    @property
+    def replay_window_required(self) -> int:
+        return max(self._max_window, self._replay_window_required)
 
     def scope_max_window(self, scope: str = "default") -> int:
         return self._scope_max_window.get(str(scope), 1)
@@ -98,6 +104,7 @@ class NativeOperatorContext:
         self._call_idx = 0
         self._step_degrees.clear()
         self._step_refs.clear()
+        self._step_depths.clear()
         if time_ns is not None:
             self._time_ns = int(time_ns)
         else:
@@ -168,9 +175,11 @@ class NativeOperatorContext:
         self._scope = "default"
         self._time_ns = 0
         self._max_window = 1
+        self._replay_window_required = 1
         self._scope_max_window.clear()
         self._step_degrees.clear()
         self._step_refs.clear()
+        self._step_depths.clear()
         self._ts_node_degrees.clear()
         self._has_nonlinear_ts = False
 
@@ -261,6 +270,19 @@ class NativeOperatorContext:
                     self._has_nonlinear_ts = True
                 else:
                     self._ts_node_degrees[key] = cur_pair
+            in_depth = 0
+            for raw_in in inputs:
+                if isinstance(raw_in, np.ndarray):
+                    d_in = self._step_depths.get(id(raw_in), 0)
+                    if d_in > in_depth:
+                        in_depth = d_in
+            eff_p = max(1, int(period))
+            if op_name == "ts_ema" and (self._has_nonlinear_ts or deg_x is None or in_depth > 0):
+                eff_p = max(eff_p, 15 * (eff_p + 1))
+            total_depth = in_depth + eff_p
+            if total_depth > self._replay_window_required:
+                self._replay_window_required = total_depth
+            self._step_depths[id(out)] = total_depth
             self._record_out_degree(out, out_deg)
         if all_scalar and len(inputs) > 0 and self._symbol_count == 1:
             return float(out[0])
@@ -337,6 +359,14 @@ class NativeOperatorContext:
                         out_deg = d
                 elif all(d == 0 for d in in_degs):
                     out_deg = 0
+            in_depth = 0
+            for raw_in in inputs:
+                if isinstance(raw_in, np.ndarray):
+                    d_in = self._step_depths.get(id(raw_in), 0)
+                    if d_in > in_depth:
+                        in_depth = d_in
+            if in_depth > 0:
+                self._step_depths[id(out)] = in_depth
             self._record_out_degree(out, out_deg)
         if all_scalar:
             return float(out[0])

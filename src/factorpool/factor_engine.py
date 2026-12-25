@@ -27,7 +27,7 @@ from .backtest import adjust_window, build_trading_day_ids, compute_adjustment
 from .consolidators import BaseConsolidator
 from .data.calendar import MarketSessionProfile, get_market_session_profile
 from .data.catalog import DataCatalog
-from .data.factor_bridge import FactorPanel, iter_factor_panel_chunks, load_factor_panel
+from .data.factor_bridge import FactorPanel, build_catalog_from_config, discover_union_symbols, iter_factor_panel_chunks, load_factor_panel
 
 _PRICE_ADJ_FIELDS = frozenset(("open", "high", "low", "close", "value", "prev_close"))
 _VOLUME_ADJ_FIELDS = frozenset(("volume",))
@@ -488,6 +488,17 @@ class _DynamicForwardAdjuster:
             del self._hist_seg[:overflow]
             for lst in self._hist_fields.values():
                 del lst[:overflow]
+            # Prune expired day adjustment vectors so long-term streaming memory stays O(window_bars * N)
+            if self._hist_dates and len(self._day_to_q) > 256:
+                oldest_str = self._hist_dates[0].replace("-", "")[:8]
+                if oldest_str.isdigit():
+                    min_keep_day = int(oldest_str)
+                    cur_day = self._current_day_id
+                    stale = [d for d in self._day_to_q if d < min_keep_day and d != cur_day]
+                    for d in stale:
+                        self._day_to_q.pop(d, None)
+                        self._day_to_seg.pop(d, None)
+                        self._day_has_exdiv.pop(d, None)
 
     def build_adjusted_history(
         self,
@@ -624,6 +635,12 @@ class FactorComputeEngine:
 
         is_ready_now = bool(getattr(ind, "_ready", False))
         became_ready_now = (not was_ready) and is_ready_now
+        if self._adjuster is not None:
+            native_ctx = getattr(ind, "_native_ctx", None)
+            if native_ctx is not None:
+                req_w = int(getattr(native_ctx, "replay_window_required", 1) or 1)
+                if req_w + 8 > self._adjuster.window_bars:
+                    self._adjuster.window_bars = min(req_w + 8, 4096)
         if should_publish:
             vec = _extract_indicator_vector(getattr(ind, "value", None), n_s)
             return True, vec, became_ready_now, is_ready_now
@@ -721,6 +738,8 @@ class FactorComputeEngine:
         )
         events_by_base_idx: dict[int, list[tuple[int, Callable, FrameInput, int]]] = {}
         for cons_idx, (cons, handler) in enumerate(consolidators):
+            if hasattr(cons, "reset"):
+                cons.reset()
             cons_panel, end_indices = cons.consolidate_panel_chunk(
                 hist_panel, is_final_chunk=False, drop_incomplete_tail=True
             )
@@ -1436,13 +1455,16 @@ def resolve_auto_chunk_days(
     end_date: str | None,
     frequency: str,
     explicit_chunk_days: int | None = None,
+    *,
+    n_symbols: int | None = None,
+    target_chunk_mb: float = 160.0,
 ) -> int | None:
-    """Automatically select a safe streaming chunk size for long-term intraday tasks.
+    """Automatically select a safe streaming chunk size based on frequency, horizon, and universe scale.
 
     - Respects explicit ``chunk_days > 0`` when provided.
     - Leaves daily/weekly/monthly tasks in single-pass mode unless explicitly chunked.
-    - Automatically streams intraday tasks spanning long horizons so 1y/10y minute
-      backtests never require manual ``chunk_days`` configuration to stay within RAM.
+    - For intraday tasks, estimates per-day panel memory from ``n_symbols`` and bars/day so
+      long-term minute tasks stay bounded by ``target_chunk_mb`` regardless of total years.
     """
     if explicit_chunk_days is not None:
         val = int(explicit_chunk_days)
@@ -1458,6 +1480,29 @@ def resolve_auto_chunk_days(
         return None
     if span_days <= 0:
         return None
+
+    bars_per_day_map = {
+        "1m": 240, "1min": 240, "minute": 240, "min": 240,
+        "2m": 120, "3m": 80,
+        "5m": 48, "5min": 48,
+        "10m": 24, "15m": 16, "15min": 16,
+        "30m": 8, "30min": 8,
+        "60m": 4, "1h": 4,
+    }
+    bars_per_day = bars_per_day_map.get(freq, 60)
+
+    if n_symbols is not None and n_symbols > 0:
+        # Estimate ~8 float64 fields per bar * 8 bytes/float64
+        bytes_per_trading_day = float(bars_per_day) * float(n_symbols) * 64.0
+        est_trading_days = max(1.0, span_days * (242.0 / 365.0))
+        total_mb = (bytes_per_trading_day * est_trading_days) / (1024.0 * 1024.0)
+        if total_mb <= target_chunk_mb * 1.25:
+            return None
+        target_bytes = max(32.0, float(target_chunk_mb)) * 1024.0 * 1024.0
+        trading_days_per_chunk = max(3.0, target_bytes / max(1.0, bytes_per_trading_day))
+        cal_days = int(round(trading_days_per_chunk * (365.0 / 242.0)))
+        return max(5, min(90, cal_days))
+
     if freq in ("1m", "1min", "minute", "min"):
         return 20 if span_days > 35 else None
     if freq in ("2m", "3m", "5m", "5min", "10m", "15m", "15min", "30m", "30min", "60m", "1h"):
@@ -1514,11 +1559,18 @@ def compute_factor(
         base_frequency=base_freq,
         session_profile=market,
     )
+    cat = build_catalog_from_config(data, catalog=catalog) if catalog is None else catalog
+    union_syms = (
+        discover_union_symbols(settings, data, warmup_bars=warmup_bars, future_bars=0, catalog=cat)
+        if base_freq.lower() not in ("1d", "d", "daily", "day", "1w", "w", "weekly", "1m_cal", "monthly")
+        else None
+    )
     eff_chunk_days = resolve_auto_chunk_days(
         str(settings.get("start_date") or data.get("factor_start") or ""),
         str(settings.get("end_date") or data.get("factor_end") or ""),
         base_freq,
         chunk_days,
+        n_symbols=len(union_syms) if union_syms else None,
     )
     if eff_chunk_days is not None and eff_chunk_days > 0:
         chunks = iter_factor_panel_chunks(
@@ -1527,7 +1579,8 @@ def compute_factor(
             chunk_days=int(eff_chunk_days),
             warmup_bars=warmup_bars,
             future_bars=0,
-            catalog=catalog,
+            catalog=cat,
+            fixed_symbols=union_syms,
         )
         return compute_factor_streaming(
             indicator,
