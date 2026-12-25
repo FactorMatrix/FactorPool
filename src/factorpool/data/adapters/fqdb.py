@@ -20,11 +20,7 @@ import pyarrow.dataset as ds
 from ..adapter import AUTO_AXIS, DataAdapter, DatasetMetadata, PeriodPackage, infer_dataset_axes
 from ..errors import ErrorCode, FactorPoolComputeError
 from ..semantics import FieldMetadata, FieldSemantics, classify_field_semantics
-from ._arrow_io import (
-    discover_arrow_dataset_instruments,
-    iter_arrow_dataset_batches,
-    read_arrow_dataset_range,
-)
+from ._arrow_io import discover_arrow_dataset_instruments, iter_arrow_dataset_batches, read_arrow_dataset_range
 
 
 @lru_cache(maxsize=4096)

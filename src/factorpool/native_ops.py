@@ -78,6 +78,8 @@ class NativeOperatorContext:
         self._step_refs: list[Any] = []
         self._ts_node_degrees: dict[tuple[str, int, str, int], tuple[int, int]] = {}
         self._has_nonlinear_ts: bool = False
+        self._has_infinite_history_nonlinear: bool = False
+        self._max_nonlinear_ema_period: int = 0
 
     @property
     def symbol_count(self) -> int:
@@ -130,6 +132,14 @@ class NativeOperatorContext:
     @property
     def can_inplace_rescale(self) -> bool:
         return not self._has_nonlinear_ts
+
+    @property
+    def has_infinite_history_nonlinear(self) -> bool:
+        return self._has_infinite_history_nonlinear
+
+    @property
+    def max_nonlinear_ema_period(self) -> int:
+        return self._max_nonlinear_ema_period
 
     def rescale_columns(
         self,
@@ -227,7 +237,7 @@ class NativeOperatorContext:
             tuple(prepped),
             opts,
         )
-        out = np.frombuffer(raw, dtype=np.float64).copy()
+        out = np.frombuffer(raw, dtype=np.float64)
         if self._step_degrees:
             in_degs = [self._get_degree(inputs[i], prepped[i] is not inputs[i] and np.isscalar(prepped[i])) for i in range(len(inputs))]
             key = (self._scope, call_idx, op_name, int(period))
@@ -278,7 +288,12 @@ class NativeOperatorContext:
                         in_depth = d_in
             eff_p = max(1, int(period))
             if op_name == "ts_ema" and (self._has_nonlinear_ts or deg_x is None or in_depth > 0):
+                self._has_infinite_history_nonlinear = True
+                if eff_p > self._max_nonlinear_ema_period:
+                    self._max_nonlinear_ema_period = eff_p
                 eff_p = max(eff_p, 15 * (eff_p + 1))
+            elif op_name in ("hump",) and (deg_x is None or deg_x != 0):
+                self._has_infinite_history_nonlinear = True
             total_depth = in_depth + eff_p
             if total_depth > self._replay_window_required:
                 self._replay_window_required = total_depth
@@ -315,9 +330,17 @@ class NativeOperatorContext:
             tuple(prepped),
             options or {},
         )
-        out = np.frombuffer(raw, dtype=np.float64).copy()
+        out = np.frombuffer(raw, dtype=np.float64)
         if self._step_degrees:
             in_degs = [self._get_degree(inputs[i], np.isscalar(prepped[i])) for i in range(len(inputs))]
+            in_depth = 0
+            for raw_in in inputs:
+                if isinstance(raw_in, np.ndarray):
+                    d_in = self._step_depths.get(id(raw_in), 0)
+                    if d_in > in_depth:
+                        in_depth = d_in
+            if in_depth > 0:
+                self._step_depths[id(out)] = in_depth
             if all(d == 0 for d in in_degs):
                 self._record_out_degree(out, 0)
         if all_scalar and self._symbol_count == 1:
@@ -337,7 +360,7 @@ class NativeOperatorContext:
             op_name,
             tuple(prepped),
         )
-        out = np.frombuffer(raw, dtype=np.float64).copy()
+        out = np.frombuffer(raw, dtype=np.float64)
         if self._step_degrees and not all_scalar:
             in_degs = [self._get_degree(inputs[i], np.isscalar(prepped[i])) for i in range(len(inputs))]
             out_deg: int | None = None

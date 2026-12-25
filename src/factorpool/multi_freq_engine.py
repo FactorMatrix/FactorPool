@@ -475,7 +475,22 @@ def run_unified_simulation(
         and base_freq_check.lower() not in ("1d", "d", "daily", "day", "1w", "w", "weekly", "1m_cal", "monthly")
     ):
         cat_resolved = build_catalog_from_config(data, catalog=catalog)
-        union_syms = discover_union_symbols(settings, data, catalog=cat_resolved)
+        _probe_ind = indicator_cls(**dict(parsed.get("factor_params") or {}))
+        _probe_delay = int(settings.get("delay", 0))
+        _probe_market = data.get("market") or settings.get("market") or settings.get("region")
+        _probe_warmup = compute_warmup_bars(
+            _probe_ind,
+            base_frequency=base_freq_check,
+            session_profile=_probe_market,
+        )
+        _probe_future = max(2, _probe_delay + 2)
+        union_syms = discover_union_symbols(
+            settings,
+            data,
+            warmup_bars=_probe_warmup,
+            future_bars=_probe_future,
+            catalog=cat_resolved,
+        )
     eff_chunk_days = resolve_auto_chunk_days(
         str(settings.get("start_date") or data.get("factor_start") or ""),
         str(settings.get("end_date") or data.get("factor_end") or ""),

@@ -797,24 +797,33 @@ def discover_union_symbols(
     universe = settings.get("universe", data.get("universe"))
     if universe not in (None, "ALL_A", "all_a_dynamic", "fixture"):
         return sorted({str(s) for s in universe})
+    frequency = str(settings.get("frequency") or data.get("frequency") or "1d")
+    first = date.fromisoformat(str(settings.get("start_date") or data["factor_start"])).isoformat()
+    last = date.fromisoformat(str(settings.get("end_date") or data["factor_end"])).isoformat()
+    cat = build_catalog_from_config(data, catalog=catalog)
+    bindings = parse_field_bindings(dict(data.get("fields") or {}))
+    primary_ds = _choose_primary_dataset(bindings, cat, frequency)
+    expanded_start, expanded_end = _expand_window(
+        cat, primary_ds, first, last, frequency, warmup_bars, future_bars
+    )
     try:
-        frequency = str(settings.get("frequency") or data.get("frequency") or "1d")
-        first = date.fromisoformat(str(settings.get("start_date") or data["factor_start"])).isoformat()
-        last = date.fromisoformat(str(settings.get("end_date") or data["factor_end"])).isoformat()
-        cat = build_catalog_from_config(data, catalog=catalog)
-        bindings = parse_field_bindings(dict(data.get("fields") or {}))
-        primary_ds = _choose_primary_dataset(bindings, cat, frequency)
-        expanded_start, expanded_end = _expand_window(
-            cat, primary_ds, first, last, frequency, warmup_bars, future_bars
-        )
         syms = cat.discover_instruments(
             primary_ds,
             start_date=expanded_start,
             end_date=expanded_end,
         )
-        return syms if syms else None
-    except Exception:
-        return None
+    except Exception as exc:
+        raise RuntimeError(
+            f"Union symbol discovery failed for dataset '{primary_ds}' over "
+            f"[{expanded_start}, {expanded_end}] (warmup_bars={warmup_bars}, future_bars={future_bars}): {exc}. "
+            "Refusing to silently degrade to an unstable cross-chunk symbol axis."
+        ) from exc
+    if not syms:
+        raise ValueError(
+            f"Union symbol discovery returned no instruments for dataset '{primary_ds}' over "
+            f"[{expanded_start}, {expanded_end}]. Refusing to proceed with an empty or unstable symbol axis."
+        )
+    return list(syms)
 
 
 _discover_union_symbols = discover_union_symbols
@@ -851,6 +860,11 @@ def iter_factor_panel_chunks(
             catalog=cat,
         )
     )
+    if not union_syms:
+        raise ValueError(
+            "Streaming chunk iteration requires a non-empty fixed union symbol axis; "
+            "refusing to run with an unstable cross-chunk symbol axis."
+        )
     step = max(1, int(chunk_days))
     cursor = start
     is_first = True
