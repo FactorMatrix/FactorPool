@@ -462,23 +462,26 @@ void compute_ranks_fast(const std::vector<double>& vals, std::vector<ValIdx>& pa
 double pearson_corr(const std::vector<double>& a, const std::vector<double>& b) {
   const std::size_t n = a.size();
   if (n < 2) return kNaN;
-  long double sx = 0.0L, sy = 0.0L;
+  const double* __restrict__ pa = a.data();
+  const double* __restrict__ pb = b.data();
+  double sx = 0.0, sy = 0.0;
   for (std::size_t i = 0; i < n; ++i) {
-    sx += static_cast<long double>(a[i]);
-    sy += static_cast<long double>(b[i]);
+    sx += pa[i];
+    sy += pb[i];
   }
-  const long double mx = sx / static_cast<long double>(n);
-  const long double my = sy / static_cast<long double>(n);
-  long double xx = 0.0L, yy = 0.0L, xy = 0.0L;
+  const double inv_n = 1.0 / static_cast<double>(n);
+  const double mx = sx * inv_n;
+  const double my = sy * inv_n;
+  double xx = 0.0, yy = 0.0, xy = 0.0;
   for (std::size_t i = 0; i < n; ++i) {
-    const long double dx = static_cast<long double>(a[i]) - mx;
-    const long double dy = static_cast<long double>(b[i]) - my;
+    const double dx = pa[i] - mx;
+    const double dy = pb[i] - my;
     xx += dx * dx;
     yy += dy * dy;
     xy += dx * dy;
   }
-  if (xx <= 0.0L || yy <= 0.0L) return kNaN;
-  return std::clamp(static_cast<double>(xy / std::sqrt(xx * yy)), -1.0, 1.0);
+  if (xx <= 0.0 || yy <= 0.0) return kNaN;
+  return std::clamp(xy / std::sqrt(xx * yy), -1.0, 1.0);
 }
 
 IcPair compute_ic_pair(const double* f, const double* r, std::size_t n_symbols, int min_pairs,
@@ -874,8 +877,96 @@ struct SimSession {
   std::size_t rebalance_count = 0;
   std::int64_t decay_step_time = 0;
 
-  // Directly reuse existing C++ BrainTemporal("ts_decay_linear", period=d, dense=false)
-  std::unique_ptr<ops::BrainTemporal> decay_node;
+  // O(1) incremental linear decay matching BrainTemporal("ts_decay_linear", d, dense=false)
+  struct FastSimDecay {
+    std::size_t period = 0;
+    std::size_t n_syms = 0;
+    std::size_t head = 0;
+    std::size_t filled = 0;
+    std::uint64_t step = 0;
+    std::vector<double> ring;
+    std::vector<double> sum;
+    std::vector<double> w_sum;
+    std::vector<std::size_t> inf_cnt;
+
+    void init(std::size_t d, std::size_t n) {
+      period = d;
+      n_syms = n;
+      head = 0;
+      filled = 0;
+      step = 0;
+      ring.assign(d * n, kNaN);
+      sum.assign(n, 0.0);
+      w_sum.assign(n, 0.0);
+      inf_cnt.assign(n, 0U);
+    }
+
+    void update(const double* f_row, const std::uint8_t* v_row, bool pasteurize, double* out) {
+      const bool evicting = (filled == period);
+      double* __restrict__ wrow = ring.data() + head * n_syms;
+      double* __restrict__ s_arr = sum.data();
+      double* __restrict__ ws_arr = w_sum.data();
+      std::size_t* __restrict__ inf_arr = inf_cnt.data();
+      const double w_cap = static_cast<double>(period);
+      const double inv_den = 2.0 / (w_cap * (w_cap + 1.0));
+      const bool refresh = (step > 0 && (step % 256ULL) == 0 && evicting);
+
+      for (std::size_t n = 0; n < n_syms; ++n) {
+        double old_v = kNaN;
+        if (evicting) {
+          old_v = wrow[n];
+          if (std::isinf(old_v)) --inf_arr[n];
+        }
+        const double raw = (!pasteurize || v_row[n] != 0) ? f_row[n] : kNaN;
+        wrow[n] = raw;
+        if (std::isinf(raw)) ++inf_arr[n];
+
+        const double prev_s = s_arr[n];
+        const double eff_old = (evicting && std::isfinite(old_v)) ? old_v : 0.0;
+        const double eff_new = std::isfinite(raw) ? raw : 0.0;
+        if (!evicting) {
+          ws_arr[n] += static_cast<double>(filled + 1) * eff_new;
+          s_arr[n] = prev_s + eff_new;
+        } else {
+          ws_arr[n] = ws_arr[n] - prev_s + w_cap * eff_new;
+          s_arr[n] = prev_s - eff_old + eff_new;
+        }
+      }
+      head = (head + 1 == period) ? 0 : (head + 1);
+      if (filled < period) ++filled;
+      ++step;
+
+      if (refresh) {
+        for (std::size_t n = 0; n < n_syms; ++n) {
+          double s = 0.0, ws = 0.0;
+          std::size_t infc = 0;
+          for (std::size_t age = 0; age < period; ++age) {
+            const std::size_t slot = (head + age) % period;
+            const double v = ring[slot * n_syms + n];
+            if (std::isfinite(v)) {
+              s += v;
+              ws += static_cast<double>(age + 1) * v;
+            } else if (std::isinf(v)) {
+              ++infc;
+            }
+          }
+          s_arr[n] = s;
+          ws_arr[n] = ws;
+          inf_arr[n] = infc;
+        }
+      }
+      if (filled < period) {
+        for (std::size_t n = 0; n < n_syms; ++n) out[n] = kNaN;
+        return;
+      }
+      for (std::size_t n = 0; n < n_syms; ++n) {
+        out[n] = (inf_arr[n] == 0) ? (ws_arr[n] * inv_den) : kNaN;
+      }
+    }
+  };
+  bool use_decay = false;
+  FastSimDecay fast_decay;
+  std::vector<double> scratch_decayed;
   std::vector<std::uint8_t> ones_mask;
 
   std::deque<PendingSignal> signal_queue;
@@ -911,15 +1002,9 @@ struct SimSession {
         scratch_bt_args(1, std::vector<double>(n_syms, kNaN)),
         scratch_bt_ready(1, std::vector<std::uint8_t>(n_syms, 1)) {
     if (cfg.decay >= 2) {
-      ops::BrainTemporalSpec spec;
-      spec.op = "ts_decay_linear";
-      spec.period = static_cast<std::size_t>(cfg.decay);
-      spec.dense = false;
-      spec.valid_observations = false;
-      decay_node = std::make_unique<ops::BrainTemporal>(std::move(spec));
-      std::vector<std::string> sym_axis(n_symbols);
-      for (std::size_t i = 0; i < n_symbols; ++i) sym_axis[i] = std::to_string(i);
-      decay_node->set_axis(sym_axis);
+      use_decay = true;
+      fast_decay.init(static_cast<std::size_t>(cfg.decay), n_symbols);
+      scratch_decayed.assign(n_symbols, kNaN);
     }
     if (cfg.groups >= 2) {
       for (int g = 0; g < cfg.groups; ++g) {
@@ -996,30 +1081,33 @@ struct SimSession {
       }
 
       // Phase 2: Publish factor & apply scheduled rebalance at bar t close (earns R[t+1] first)
+      const double* direct_decayed_ptr = nullptr;
+      const double* direct_raw_ptr = nullptr;
+      bool direct_rebalance = false;
+
       if (pub_mask[t] != 0) {
-        std::vector<double> decayed_vec(n_symbols, kNaN);
-        if (decay_node) {
-          // Reuse C++ BrainTemporal("ts_decay_linear", d, dense=false) ONLY on published bars
-          std::vector<std::uint8_t> present(n_symbols, 1);
-          for (std::size_t n = 0; n < n_symbols; ++n) {
-            scratch_bt_args[0][n] = (!cfg.pasteurize || v_row[n] != 0) ? f_row[n] : kNaN;
-          }
-          ++decay_step_time;
-          auto bt_res = decay_node->update(decay_step_time, scratch_bt_args, scratch_bt_ready, present);
-          decayed_vec = std::move(bt_res.values);
-        } else {
-          std::memcpy(decayed_vec.data(), f_row, n_symbols * sizeof(double));
+        const double* dec_src = f_row;
+        if (use_decay) {
+          fast_decay.update(f_row, v_row, cfg.pasteurize, scratch_decayed.data());
+          dec_src = scratch_decayed.data();
         }
 
         if (in_signal_range) {
           ++publication_count;
-          PendingSignal sig;
-          sig.target_bar = global_bar + static_cast<std::size_t>(cfg.delay);
-          sig.decayed_factor = std::move(decayed_vec);
-          if (cfg.groups >= 2) {
-            sig.raw_factor.assign(f_row, f_row + n_symbols);
+          if (cfg.delay == 0 && signal_queue.empty()) {
+            // Zero-allocation fast path when delay == 0
+            direct_decayed_ptr = dec_src;
+            direct_raw_ptr = f_row;
+            direct_rebalance = true;
+          } else {
+            PendingSignal sig;
+            sig.target_bar = global_bar + static_cast<std::size_t>(cfg.delay);
+            sig.decayed_factor.assign(dec_src, dec_src + n_symbols);
+            if (cfg.groups >= 2) {
+              sig.raw_factor.assign(f_row, f_row + n_symbols);
+            }
+            signal_queue.push_back(std::move(sig));
           }
-          signal_queue.push_back(std::move(sig));
 
           if (cfg.compute_ic) {
             PendingMultiIc pic;
@@ -1039,18 +1127,22 @@ struct SimSession {
       }
 
       // Apply effective signal at bar t close (if multiple map to same bar, take latest)
-      bool rebalanced = false;
+      bool rebalanced = direct_rebalance;
       PendingSignal active_sig;
+      const double* active_decayed_ptr = direct_decayed_ptr;
+      const double* active_raw_ptr = direct_raw_ptr;
       while (!signal_queue.empty() && signal_queue.front().target_bar == global_bar) {
         active_sig = std::move(signal_queue.front());
         signal_queue.pop_front();
         rebalanced = true;
+        active_decayed_ptr = active_sig.decayed_factor.data();
+        active_raw_ptr = active_sig.raw_factor.empty() ? nullptr : active_sig.raw_factor.data();
       }
 
       if (rebalanced && in_signal_range) {
         // Unified weight builder shared with alpha_targets.cpp
         auto wres = fp::build_alpha_weights_row(
-            active_sig.decayed_factor.data(), v_row, n_symbols,
+            active_decayed_ptr, v_row, n_symbols,
             cfg.pasteurize, cfg.market_neutral, cfg.truncation,
             scratch_weights, scratch_sel, scratch_vals);
         alpha_book.rebalance(
@@ -1058,16 +1150,18 @@ struct SimSession {
             wres.gross, wres.net, wres.unallocated_gross, day_id, cfg.save_bar_details);
         ++rebalance_count;
 
-        // Quantile group portfolios if requested (cache-friendly ValIdx sort)
-        if (cfg.groups >= 2) {
+        // Quantile group portfolios if requested (zero-alloc stable-equivalent sort via index tie-break)
+        if (cfg.groups >= 2 && active_raw_ptr != nullptr) {
           scratch_pairs.clear();
           for (std::size_t n = 0; n < n_symbols; ++n) {
-            if ((!cfg.pasteurize || v_row[n] != 0) && std::isfinite(active_sig.raw_factor[n])) {
-              scratch_pairs.push_back({active_sig.raw_factor[n], static_cast<std::uint32_t>(n)});
+            if ((!cfg.pasteurize || v_row[n] != 0) && std::isfinite(active_raw_ptr[n])) {
+              scratch_pairs.push_back({active_raw_ptr[n], static_cast<std::uint32_t>(n)});
             }
           }
-          std::stable_sort(scratch_pairs.begin(), scratch_pairs.end(),
-                           [](const ValIdx& a, const ValIdx& b) { return a.first < b.first; });
+          std::sort(scratch_pairs.begin(), scratch_pairs.end(),
+                    [](const ValIdx& a, const ValIdx& b) {
+                      return (a.first < b.first) || (a.first == b.first && a.second < b.second);
+                    });
           const std::size_t sz = scratch_pairs.size();
           const std::size_t G = static_cast<std::size_t>(cfg.groups);
           for (std::size_t g = 0; g < G; ++g) {
@@ -1587,7 +1681,7 @@ PyObject* sim_consolidate_blocks(PyObject*, PyObject* args) {
         const std::size_t e_u = static_cast<std::size_t>(e);
         if (e_u - s_u == 1) {
           const double* src = mat.data + s_u * N;
-          for (std::size_t n = 0; n < N; ++n) dst[n] = src[n];
+          for (std::size_t n = 0; n < N; ++n) dst[n] = std::isfinite(src[n]) ? src[n] : kNaN;
           return;
         }
         switch (rule) {
