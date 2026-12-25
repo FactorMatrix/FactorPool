@@ -2,10 +2,13 @@
 #include "../parallel.hpp"
 
 #include <algorithm>
+#include <array>
 #include <cmath>
+#include <cstdio>
 #include <cstring>
 #include <limits>
 #include <numeric>
+#include <sstream>
 #include <stdexcept>
 #include <string_view>
 
@@ -19,6 +22,25 @@ void dataset_capsule_destructor(PyObject* cap) {
   auto* ptr = static_cast<std::shared_ptr<NativeDataset>*>(
       PyCapsule_GetPointer(cap, kDatasetCapsuleName));
   delete ptr;
+}
+
+// Fast 64-bit FNV-1a hash for deterministic universe and time-axis fingerprints.
+constexpr std::uint64_t kFnvOffset = 14695981039346656037ULL;
+constexpr std::uint64_t kFnvPrime = 1099511628211ULL;
+
+inline std::uint64_t fnv1a_bytes(std::uint64_t h, const void* data, std::size_t len) noexcept {
+  const auto* p = static_cast<const std::uint8_t*>(data);
+  for (std::size_t i = 0; i < len; ++i) {
+    h ^= static_cast<std::uint64_t>(p[i]);
+    h *= kFnvPrime;
+  }
+  return h;
+}
+
+std::string hex64(std::uint64_t v) {
+  char buf[20];
+  std::snprintf(buf, sizeof(buf), "%016llx", static_cast<unsigned long long>(v));
+  return std::string(buf);
 }
 
 // Fast CRC32 (IEEE 802.3) matching Python zlib.crc32 for FPCL cache frames.
@@ -42,6 +64,46 @@ std::uint32_t crc32_ieee(const std::uint8_t* data, std::size_t len) {
 }
 
 }  // namespace
+
+void NativeDataset::finalize_fingerprints() {
+  std::uint64_t uh = kFnvOffset;
+  const std::uint8_t sep = 0;
+  for (const auto& s : symbols) {
+    uh = fnv1a_bytes(uh, s.data(), s.size());
+    uh = fnv1a_bytes(uh, &sep, 1);
+  }
+  universe_hash = uh;
+
+  std::uint64_t th = kFnvOffset;
+  if (!timestamps.empty()) {
+    th = fnv1a_bytes(th, timestamps.data(), timestamps.size() * sizeof(std::int64_t));
+  }
+  if (!trading_day_ids.empty()) {
+    th = fnv1a_bytes(th, trading_day_ids.data(), trading_day_ids.size() * sizeof(std::int64_t));
+  }
+  time_axis_hash = th;
+}
+
+std::string NativeDataset::context_fingerprint() const {
+  const std::int64_t ts0 = timestamps.empty() ? 0 : timestamps.front();
+  const std::int64_t ts1 = timestamps.empty() ? 0 : timestamps.back();
+  std::ostringstream oss;
+  oss << "ctx:" << dataset_id
+      << "|v=" << data_version
+      << "|T=" << n_times
+      << "|N=" << n_symbols
+      << "|ts=" << ts0 << ".." << ts1
+      << "|th=" << hex64(time_axis_hash)
+      << "|uh=" << hex64(universe_hash)
+      << "|bf=" << base_freq
+      << "|af=" << agg_freq
+      << "|adj=" << adj_mode
+      << "|pit=" << pit_mode
+      << "|mp=" << missing_policy
+      << "|wu=" << warmup_bars
+      << "|av=" << algo_version;
+  return oss.str();
+}
 
 std::shared_ptr<NativeDataset> unwrap_dataset(PyObject* obj) {
   auto* ptr = static_cast<std::shared_ptr<NativeDataset>*>(
@@ -216,14 +278,12 @@ void NativeDataset::ensure_returns() const {
 
       double ref = kNaN;
       if (!is_intraday) {
-        // Daily: strict close / prev_close - 1 (fallback to previous finite close only if prev_close absent)
         if (prev_close && std::isfinite(prev_close[idx]) && prev_close[idx] > 0.0) {
           ref = prev_close[idx];
         } else if (std::isfinite(last_valid_close) && last_valid_close > 0.0) {
           ref = last_valid_close;
         }
       } else {
-        // Intraday: first minute of day uses daily prev_close; subsequent minutes use previous minute close
         if (is_new_day) {
           if (prev_close && std::isfinite(prev_close[idx]) && prev_close[idx] > 0.0) {
             ref = prev_close[idx];
@@ -283,7 +343,6 @@ void NativeDataset::ensure_dynamic_adj() const {
     });
   } else if (it_close != fields.end() && it_prev != fields.end() &&
              it_close->second.size() == T * N && it_prev->second.size() == T * N) {
-    // Dynamic no-lookahead adjustment ratio from close[t-1] vs prev_close[t]
     const double* close = it_close->second.data();
     const double* prev = it_prev->second.data();
     fp::parallel_for(N, T * N, [&](std::size_t s) {
@@ -335,16 +394,26 @@ PyObject* native_dataset_from_long_table(PyObject*, PyObject* args, PyObject* kw
   try {
     static const char* kwlist[] = {
         "timestamps", "symbols", "fields", "trading_day_ids",
-        "is_intraday", "dataset_id", "data_version", nullptr};
+        "is_intraday", "dataset_id", "data_version",
+        "base_freq", "agg_freq", "adj_mode", "pit_mode",
+        "missing_policy", "warmup_bars", "algo_version", nullptr};
     PyObject *ts_obj = nullptr, *sym_obj = nullptr, *fields_obj = nullptr;
     PyObject* day_obj = Py_None;
     int is_intraday = 0;
     const char* dataset_id = "default";
     const char* data_version = "v1";
+    const char* base_freq = nullptr;
+    const char* agg_freq = "";
+    const char* adj_mode = "dynamic_forward";
+    const char* pit_mode = "asof";
+    const char* missing_policy = "nan_mask";
+    unsigned long long warmup_bars = 0;
+    const char* algo_version = "fp-native-v2";
     if (!PyArg_ParseTupleAndKeywords(
-            args, kwargs, "OOO|Opss:native_dataset_from_long_table",
+            args, kwargs, "OOO|OpsszssssKs:native_dataset_from_long_table",
             const_cast<char**>(kwlist),
-            &ts_obj, &sym_obj, &fields_obj, &day_obj, &is_intraday, &dataset_id, &data_version)) {
+            &ts_obj, &sym_obj, &fields_obj, &day_obj, &is_intraday, &dataset_id, &data_version,
+            &base_freq, &agg_freq, &adj_mode, &pit_mode, &missing_policy, &warmup_bars, &algo_version)) {
       return nullptr;
     }
     if (!PyDict_Check(fields_obj)) {
@@ -382,10 +451,16 @@ PyObject* native_dataset_from_long_table(PyObject*, PyObject* args, PyObject* kw
     ds->dataset_id = dataset_id;
     ds->data_version = data_version;
     ds->is_intraday = (is_intraday != 0);
+    ds->base_freq = base_freq ? std::string(base_freq) : (ds->is_intraday ? "1m" : "1d");
+    ds->agg_freq = agg_freq ? agg_freq : "";
+    ds->adj_mode = adj_mode ? adj_mode : "dynamic_forward";
+    ds->pit_mode = pit_mode ? pit_mode : "asof";
+    ds->missing_policy = missing_policy ? missing_policy : "nan_mask";
+    ds->warmup_bars = static_cast<std::uint64_t>(warmup_bars);
+    ds->algo_version = algo_version ? algo_version : "fp-native-v2";
 
     PyThreadState* thread = PyEval_SaveThread();
     try {
-      // 1. Discover sorted unique timestamps and symbols in C++20
       std::vector<std::int64_t> uniq_ts = raw_ts;
       std::sort(uniq_ts.begin(), uniq_ts.end());
       uniq_ts.erase(std::unique(uniq_ts.begin(), uniq_ts.end()), uniq_ts.end());
@@ -417,7 +492,6 @@ PyObject* native_dataset_from_long_table(PyObject*, PyObject* args, PyObject* kw
         ds->fields[kv.first].assign(T * N, kNaN);
       }
 
-      // 2. Scatter long rows into aligned C++20 columnar buffers (last-write-wins on duplicate keys)
       for (std::size_t r = 0; r < M; ++r) {
         const std::size_t ti = ts_map[raw_ts[r]];
         const std::size_t si = ds->symbol_to_idx[raw_syms[r]];
@@ -428,6 +502,7 @@ PyObject* native_dataset_from_long_table(PyObject*, PyObject* args, PyObject* kw
           ds->fields[kv.first][idx] = kv.second[r];
         }
       }
+      ds->finalize_fingerprints();
     } catch (...) {
       PyEval_RestoreThread(thread);
       throw;
@@ -447,16 +522,26 @@ PyObject* native_dataset_from_dense(PyObject*, PyObject* args, PyObject* kwargs)
   try {
     static const char* kwlist[] = {
         "timestamps", "symbols", "fields", "trading_day_ids",
-        "is_intraday", "dataset_id", "data_version", nullptr};
+        "is_intraday", "dataset_id", "data_version",
+        "base_freq", "agg_freq", "adj_mode", "pit_mode",
+        "missing_policy", "warmup_bars", "algo_version", nullptr};
     PyObject *ts_obj = nullptr, *sym_obj = nullptr, *fields_obj = nullptr;
     PyObject* day_obj = Py_None;
     int is_intraday = 0;
     const char* dataset_id = "default";
     const char* data_version = "v1";
+    const char* base_freq = nullptr;
+    const char* agg_freq = "";
+    const char* adj_mode = "dynamic_forward";
+    const char* pit_mode = "asof";
+    const char* missing_policy = "nan_mask";
+    unsigned long long warmup_bars = 0;
+    const char* algo_version = "fp-native-v2";
     if (!PyArg_ParseTupleAndKeywords(
-            args, kwargs, "OOO|Opss:native_dataset_from_dense",
+            args, kwargs, "OOO|OpsszssssKs:native_dataset_from_dense",
             const_cast<char**>(kwlist),
-            &ts_obj, &sym_obj, &fields_obj, &day_obj, &is_intraday, &dataset_id, &data_version)) {
+            &ts_obj, &sym_obj, &fields_obj, &day_obj, &is_intraday, &dataset_id, &data_version,
+            &base_freq, &agg_freq, &adj_mode, &pit_mode, &missing_policy, &warmup_bars, &algo_version)) {
       return nullptr;
     }
     if (!PyDict_Check(fields_obj)) {
@@ -467,6 +552,14 @@ PyObject* native_dataset_from_dense(PyObject*, PyObject* args, PyObject* kwargs)
     ds->dataset_id = dataset_id;
     ds->data_version = data_version;
     ds->is_intraday = (is_intraday != 0);
+    ds->base_freq = base_freq ? std::string(base_freq) : (ds->is_intraday ? "1m" : "1d");
+    ds->agg_freq = agg_freq ? agg_freq : "";
+    ds->adj_mode = adj_mode ? adj_mode : "dynamic_forward";
+    ds->pit_mode = pit_mode ? pit_mode : "asof";
+    ds->missing_policy = missing_policy ? missing_policy : "nan_mask";
+    ds->warmup_bars = static_cast<std::uint64_t>(warmup_bars);
+    ds->algo_version = algo_version ? algo_version : "fp-native-v2";
+
     ds->timestamps = py_to_i64_vec(ts_obj, "timestamps");
     ds->symbols = py_to_str_vec(sym_obj, "symbols");
     const std::size_t T = ds->timestamps.size();
@@ -499,7 +592,6 @@ PyObject* native_dataset_from_dense(PyObject*, PyObject* args, PyObject* kwargs)
       ds->fields.emplace(fname, std::move(vec));
     }
 
-    // Build valid_mask from close (or first available field)
     ds->valid_mask.assign(T * N, 1);
     auto it_ref = ds->fields.find("close");
     if (it_ref == ds->fields.end() && !ds->fields.empty()) it_ref = ds->fields.begin();
@@ -509,6 +601,7 @@ PyObject* native_dataset_from_dense(PyObject*, PyObject* args, PyObject* kwargs)
         ds->valid_mask[i] = std::isfinite(ptr[i]) ? 1 : 0;
       }
     }
+    ds->finalize_fingerprints();
 
     return wrap_dataset(std::move(ds));
   } catch (const std::bad_alloc&) {
@@ -551,7 +644,6 @@ PyObject* native_dataset_attach_pit(PyObject*, PyObject* args, PyObject* kwargs)
 
     PyThreadState* thread = PyEval_SaveThread();
     try {
-      // Group PIT records by symbol index, sort by available_time, two-pointer as-of join
       std::vector<std::vector<std::pair<std::int64_t, double>>> per_sym(N);
       for (std::size_t r = 0; r < M; ++r) {
         auto it = ds->symbol_to_idx.find(syms[r]);
@@ -598,12 +690,13 @@ PyObject* native_dataset_attach_pit(PyObject*, PyObject* args, PyObject* kwargs)
 
 PyObject* native_dataset_consolidate(PyObject*, PyObject* args, PyObject* kwargs) {
   try {
-    static const char* kwlist[] = {"dataset", "bucket_ids", "new_dataset_id", nullptr};
+    static const char* kwlist[] = {"dataset", "bucket_ids", "new_dataset_id", "agg_freq", nullptr};
     PyObject *ds_obj = nullptr, *bucket_obj = nullptr;
     const char* new_id = nullptr;
+    const char* agg_freq = "consolidated";
     if (!PyArg_ParseTupleAndKeywords(
-            args, kwargs, "OO|z:native_dataset_consolidate",
-            const_cast<char**>(kwlist), &ds_obj, &bucket_obj, &new_id)) {
+            args, kwargs, "OO|zs:native_dataset_consolidate",
+            const_cast<char**>(kwlist), &ds_obj, &bucket_obj, &new_id, &agg_freq)) {
       return nullptr;
     }
 
@@ -617,13 +710,19 @@ PyObject* native_dataset_consolidate(PyObject*, PyObject* args, PyObject* kwargs
     dst->dataset_id = new_id ? std::string(new_id) : (src->dataset_id + ":consolidated");
     dst->data_version = src->data_version;
     dst->is_intraday = src->is_intraday;
+    dst->base_freq = src->base_freq;
+    dst->agg_freq = agg_freq ? agg_freq : "consolidated";
+    dst->adj_mode = src->adj_mode;
+    dst->pit_mode = src->pit_mode;
+    dst->missing_policy = src->missing_policy;
+    dst->warmup_bars = src->warmup_bars;
+    dst->algo_version = src->algo_version;
     dst->symbols = src->symbols;
     dst->symbol_to_idx = src->symbol_to_idx;
     dst->n_symbols = src->n_symbols;
 
     PyThreadState* thread = PyEval_SaveThread();
     try {
-      // Build contiguous runs of equal bucket_ids
       struct Span { std::size_t start; std::size_t end; };
       std::vector<Span> spans;
       for (std::size_t t = 0; t < src->n_times; ) {
@@ -687,6 +786,7 @@ PyObject* native_dataset_consolidate(PyObject*, PyObject* args, PyObject* kwargs
         });
         dst->fields.emplace(fname, std::move(out));
       }
+      dst->finalize_fingerprints();
     } catch (...) {
       PyEval_RestoreThread(thread);
       throw;
@@ -791,24 +891,35 @@ PyObject* native_dataset_info(PyObject*, PyObject* args) {
     auto set = [&](const char* k, PyObject* v) {
       if (v) { PyDict_SetItemString(d, k, v); Py_DECREF(v); }
     };
+    const std::string fp = ds->context_fingerprint();
     set("dataset_id", PyUnicode_FromString(ds->dataset_id.c_str()));
     set("data_version", PyUnicode_FromString(ds->data_version.c_str()));
     set("n_times", PyLong_FromSize_t(ds->n_times));
     set("n_symbols", PyLong_FromSize_t(ds->n_symbols));
     set("is_intraday", PyBool_FromLong(ds->is_intraday ? 1 : 0));
+    set("base_freq", PyUnicode_FromString(ds->base_freq.c_str()));
+    set("agg_freq", PyUnicode_FromString(ds->agg_freq.c_str()));
+    set("adj_mode", PyUnicode_FromString(ds->adj_mode.c_str()));
+    set("pit_mode", PyUnicode_FromString(ds->pit_mode.c_str()));
+    set("missing_policy", PyUnicode_FromString(ds->missing_policy.c_str()));
+    set("warmup_bars", PyLong_FromUnsignedLongLong(ds->warmup_bars));
+    set("algo_version", PyUnicode_FromString(ds->algo_version.c_str()));
+    set("start_ts", PyLong_FromLongLong(ds->timestamps.empty() ? 0 : ds->timestamps.front()));
+    set("end_ts", PyLong_FromLongLong(ds->timestamps.empty() ? 0 : ds->timestamps.back()));
+    set("universe_hash", PyUnicode_FromString(hex64(ds->universe_hash).c_str()));
+    set("time_axis_hash", PyUnicode_FromString(hex64(ds->time_axis_hash).c_str()));
+    set("context_fingerprint", PyUnicode_FromString(fp.c_str()));
     set("memory_bytes", PyLong_FromSize_t(ds->memory_bytes()));
     set("returns_cached", PyBool_FromLong(ds->returns_ready ? 1 : 0));
     set("returns_compute_count", PyLong_FromUnsignedLongLong(ds->returns_compute_count));
     set("adj_cached", PyBool_FromLong(ds->adj_ready ? 1 : 0));
     set("adj_compute_count", PyLong_FromUnsignedLongLong(ds->adj_compute_count));
-    set("ref_count", PyLong_FromLong(ds.use_count() - 1));
-
-    PyObject* flist = PyList_New(static_cast<Py_ssize_t>(ds->fields.size()));
+    PyObject* field_list = PyList_New(static_cast<Py_ssize_t>(ds->fields.size()));
     Py_ssize_t idx = 0;
     for (const auto& kv : ds->fields) {
-      PyList_SET_ITEM(flist, idx++, PyUnicode_FromString(kv.first.c_str()));
+      PyList_SET_ITEM(field_list, idx++, PyUnicode_FromString(kv.first.c_str()));
     }
-    set("fields", flist);
+    set("fields", field_list);
     return d;
   } catch (const std::exception& e) {
     if (!PyErr_Occurred()) PyErr_SetString(PyExc_ValueError, e.what());
