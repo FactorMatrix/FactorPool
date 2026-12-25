@@ -251,8 +251,13 @@ class _DynamicForwardAdjuster:
         self._hist_fields: dict[str, list[np.ndarray]] = {}
         self._hist_q: list[np.ndarray] = []
         self._hist_seg: list[np.ndarray] = []
+        self._hist_valid: list[np.ndarray] = []
         self.exdiv_replay_count: int = 0
         self.exdiv_inplace_count: int = 0
+        self.exdiv_approx_replay_count: int = 0
+        self.last_recovery_mode: str = "none"
+        self.max_truncation_error_bound: float = 0.0
+        self.total_bars_seen: int = 0
         self._last_transition: tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray] | None = None
 
         if precomputed_adjustment is not None:
@@ -459,6 +464,7 @@ class _DynamicForwardAdjuster:
         ts_ns: int,
         day_id: int,
         row_fields: dict[str, np.ndarray],
+        valid_row: np.ndarray | None = None,
     ) -> None:
         q_row = self._day_to_q.get(day_id)
         seg_row = self._day_to_seg.get(day_id)
@@ -471,6 +477,11 @@ class _DynamicForwardAdjuster:
         self._hist_ns.append(ts_ns)
         self._hist_q.append(q_row)
         self._hist_seg.append(seg_row)
+        if valid_row is not None:
+            self._hist_valid.append(np.asarray(valid_row, dtype=bool))
+        else:
+            self._hist_valid.append(np.ones(len(q_row), dtype=bool))
+        self.total_bars_seen += 1
         for k, arr in row_fields.items():
             if k not in self._hist_fields:
                 # Backfill with NaN if a new field appeared mid-stream
@@ -486,6 +497,7 @@ class _DynamicForwardAdjuster:
             del self._hist_ns[:overflow]
             del self._hist_q[:overflow]
             del self._hist_seg[:overflow]
+            del self._hist_valid[:overflow]
             for lst in self._hist_fields.values():
                 del lst[:overflow]
             # Prune expired day adjustment vectors so long-term streaming memory stays O(window_bars * N)
@@ -504,7 +516,7 @@ class _DynamicForwardAdjuster:
         self,
         basis_q: np.ndarray,
         basis_seg: np.ndarray,
-    ) -> tuple[np.ndarray, list[str], np.ndarray, dict[str, np.ndarray]]:
+    ) -> tuple[np.ndarray, list[str], np.ndarray, dict[str, np.ndarray], np.ndarray]:
         """Adjust the compact (W, N) raw history buffer to ``(basis_q, basis_seg)`` in C++20."""
         self.exdiv_replay_count += 1
         hist_q = np.ascontiguousarray(np.vstack(self._hist_q), dtype=np.float64)
@@ -520,7 +532,8 @@ class _DynamicForwardAdjuster:
                 adj_fields[k] = mat
         ts_arr = np.asarray(self._hist_ts, dtype="datetime64[ns]")
         ns_arr = np.asarray(self._hist_ns, dtype=np.int64)
-        return ts_arr, list(self._hist_dates), ns_arr, adj_fields
+        valid_mat = np.ascontiguousarray(np.vstack(self._hist_valid), dtype=bool)
+        return ts_arr, list(self._hist_dates), ns_arr, adj_fields, valid_mat
 
     def _clear_history(self) -> None:
         self._hist_ts.clear()
@@ -529,6 +542,7 @@ class _DynamicForwardAdjuster:
         self._hist_fields.clear()
         self._hist_q.clear()
         self._hist_seg.clear()
+        self._hist_valid.clear()
 
 class FactorComputeEngine:
     """Unified streaming & single-pass factor computation engine.
@@ -684,8 +698,26 @@ class FactorComputeEngine:
                     v_full[changed_cols] = v_scales
                     hook(p_full, v_full, reset_full)
                 self._adjuster.exdiv_inplace_count += 1
+                self._adjuster.last_recovery_mode = "exact_inplace"
             return
 
+        req_w = int(getattr(native_ctx, "replay_window_required", 1) or 1) if native_ctx is not None else 1
+        has_inf = bool(getattr(native_ctx, "has_infinite_history_nonlinear", False)) if native_ctx is not None else False
+        ema_p = int(getattr(native_ctx, "max_nonlinear_ema_period", 0) or 0) if native_ctx is not None else 0
+        buffered = len(self._adjuster._hist_ts)
+        truncated = self._adjuster.total_bars_seen > buffered
+        if has_custom or (has_inf and truncated) or (req_w > buffered and truncated):
+            self._adjuster.exdiv_approx_replay_count += 1
+            self._adjuster.last_recovery_mode = "bounded_window_approx_replay"
+            if ema_p > 0:
+                alpha = 2.0 / (ema_p + 1.0)
+                bound = (1.0 - alpha) ** buffered
+                if bound > self._adjuster.max_truncation_error_bound:
+                    self._adjuster.max_truncation_error_bound = float(bound)
+            else:
+                self._adjuster.max_truncation_error_bound = float("nan")
+        else:
+            self._adjuster.last_recovery_mode = "exact_finite_window_replay"
         self._replay_adjusted_history(consolidators, primary_indices, panel_meta, basis_q, basis_seg)
 
     def _replay_adjusted_history(
@@ -701,7 +733,7 @@ class FactorComputeEngine:
         ind = self.indicator
         n_s = panel_meta.n_symbols
         sym_list = list(panel_meta.symbols)
-        ts_arr, hist_dates, ns_arr, adj_fields = self._adjuster.build_adjusted_history(basis_q, basis_seg)
+        ts_arr, hist_dates, ns_arr, adj_fields, hist_valid_mask = self._adjuster.build_adjusted_history(basis_q, basis_seg)
         n_h = len(ts_arr)
         if n_h == 0:
             return
@@ -727,7 +759,7 @@ class FactorComputeEngine:
             dates=hist_dates,
             symbols=sym_list,
             fields=adj_fields,
-            valid_mask=np.ones((n_h, n_s), dtype=bool),
+            valid_mask=hist_valid_mask,
             signal_mask=np.zeros(n_h, dtype=bool),
             frequency=panel_meta.frequency,
             start_date=hist_dates[0] if hist_dates else panel_meta.start_date,
@@ -941,6 +973,7 @@ class FactorComputeEngine:
                         int(ts_ns[t_idx]),
                         day_id,
                         row_fields,
+                        valid_row=panel.valid_mask[t_idx],
                     )
             t_comp_s = time.perf_counter() - t0
             return values, published_mask, value_valid_mask, ready_mask, warmup_completed_bar, t_cons_s, t_comp_s
@@ -981,6 +1014,7 @@ class FactorComputeEngine:
                         int(ts_ns[t_idx]),
                         day_id,
                         row_fields,
+                        valid_row=panel.valid_mask[t_idx],
                     )
         else:
             # Segment chunk at ex-dividend trading-day boundaries; zero per-minute checks
@@ -1039,6 +1073,7 @@ class FactorComputeEngine:
                                 int(ts_ns[t_idx]),
                                 int(bar_day_ids[t_idx]),
                                 row_fields,
+                                valid_row=panel.valid_mask[t_idx],
                             )
                     # Apply C++20 in-place rescaling (or fallback replay) before the ex-dividend day
                     self._apply_exdiv_adjustment(
@@ -1087,6 +1122,7 @@ class FactorComputeEngine:
                                 int(ts_ns[t_idx]),
                                 int(bar_day_ids[t_idx]),
                                 row_fields,
+                                valid_row=panel.valid_mask[t_idx],
                             )
 
         # Propagate sticky ready_mask across non-event bars once ready
