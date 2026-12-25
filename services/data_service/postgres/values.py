@@ -1,7 +1,9 @@
-"""Fenced factor-value staging and atomic publication into relational long tables.
+"""Fenced factor-value staging and atomic publication into content-addressed relational long tables.
 
-Replaces legacy bytea matrix chunk tables (`factor_value_matrix_axes`, `factor_value_matrix_chunks`)
-with the standard relational long table `cn_stock_factor_values` using PostgreSQL COPY bulk writes.
+Decouples physical factor artifacts (`factor_artifacts` + `cn_stock_factor_values`) from
+individual backtest tasks (`factor_value_publications`), so multiple backtest tasks sweeping
+delay/decay/neutralization/truncation on the same (factor_key, context_fingerprint) reuse
+one materialized long-table artifact with zero duplication.
 """
 from __future__ import annotations
 
@@ -9,9 +11,9 @@ import hashlib
 import json
 import math
 import uuid
-from typing import Any, Iterable, Sequence
+from typing import Any, Iterable
 
-from . import connect, transaction
+from . import transaction
 
 LONG_TABLE_FORMAT = "long-table-v2"
 
@@ -46,20 +48,90 @@ def _copy_escape(value: Any) -> str:
     return text.replace("\\", "\\\\").replace("\t", "\\t").replace("\n", "\\n").replace("\r", "\\r")
 
 
-def _receipt_reply(*, valid: bool, count: int, sha256: str, receipt: str = ""):
+def _receipt_reply(*, valid: bool, count: int, sha256: str, receipt: str = "", artifact_id: str = ""):
     try:
         from factorpool.data_client.generated import data_pb2 as pb
 
         return pb.ReceiptReply(valid=valid, count=count, sha256=sha256, receipt=receipt)
     except Exception:
-        return {"valid": valid, "count": count, "sha256": sha256, "receipt": receipt}
+        return {
+            "valid": valid,
+            "count": count,
+            "sha256": sha256,
+            "receipt": receipt,
+            "artifact_id": artifact_id,
+        }
 
 
 class ValueStore:
-    """Stages, publishes, verifies, and paginates factor values in `cn_stock_factor_values`."""
+    """Stages, publishes, reuses, verifies, and paginates factor values in `cn_stock_factor_values`."""
 
     def __init__(self, connection=None):
         self.connection = connection
+
+    def find_or_create_artifact(
+        self,
+        factor_key: str,
+        context_fingerprint: str,
+        data_version: str = "v1",
+    ) -> tuple[str, bool]:
+        """Return (artifact_id, already_finalized) for content-addressed factor reuse."""
+        if not factor_key or not context_fingerprint:
+            raise ValueError("factor_key and context_fingerprint are required")
+        with transaction(self.connection) as conn:
+            existing = conn.execute(
+                "SELECT artifact_id,is_finalized FROM factor_artifacts "
+                "WHERE factor_key=%s AND context_fingerprint=%s",
+                (factor_key, context_fingerprint),
+            ).fetchone()
+            if existing is not None:
+                return str(existing[0]), bool(existing[1])
+            artifact_id = str(uuid.uuid4())
+            conn.execute(
+                "INSERT INTO factor_artifacts("
+                "artifact_id,factor_key,context_fingerprint,data_version,row_count,sha256,storage_format,is_finalized"
+                ") VALUES(%s,%s,%s,%s,0,'',%s,false) "
+                "ON CONFLICT(factor_key,context_fingerprint) DO NOTHING",
+                (artifact_id, factor_key, context_fingerprint, data_version, LONG_TABLE_FORMAT),
+            )
+            row = conn.execute(
+                "SELECT artifact_id,is_finalized FROM factor_artifacts "
+                "WHERE factor_key=%s AND context_fingerprint=%s",
+                (factor_key, context_fingerprint),
+            ).fetchone()
+            return str(row[0]), bool(row[1])
+
+    def bind_task_to_artifact(
+        self,
+        task_id: str,
+        attempt: int,
+        lease_token: str,
+        artifact_id: str,
+    ):
+        """Bind a backtest task to an already-finalized factor artifact with zero data copy."""
+        task = str(uuid.UUID(task_id))
+        token = str(uuid.UUID(lease_token))
+        art = str(uuid.UUID(artifact_id))
+        with transaction(self.connection) as conn:
+            _lease(conn, task, attempt, token, completed=True)
+            row = conn.execute(
+                "SELECT row_count,sha256,storage_format,is_finalized FROM factor_artifacts WHERE artifact_id=%s",
+                (art,),
+            ).fetchone()
+            if row is None or not row[3] or row[2] != LONG_TABLE_FORMAT:
+                raise ValueError("Target factor artifact is not finalized or unavailable")
+            row_count, sha256 = int(row[0]), str(row[1])
+            receipt = uuid.uuid4()
+            conn.execute(
+                "INSERT INTO factor_value_publications("
+                "task_id,artifact_id,attempt,row_count,sha256,receipt,storage_format"
+                ") VALUES(%s,%s,%s,%s,%s,%s,%s) "
+                "ON CONFLICT(task_id) DO UPDATE SET artifact_id=excluded.artifact_id,attempt=excluded.attempt,"
+                "row_count=excluded.row_count,sha256=excluded.sha256,receipt=excluded.receipt,"
+                "storage_format=excluded.storage_format,created_at=now()",
+                (task, art, attempt, row_count, sha256, receipt, LONG_TABLE_FORMAT),
+            )
+        return _receipt_reply(valid=True, count=row_count, sha256=sha256, receipt=str(receipt), artifact_id=art)
 
     def stage_long_rows(
         self,
@@ -69,19 +141,32 @@ class ValueStore:
         rows: Iterable[tuple[str, str, float | None, bool]],
         *,
         ordinal: int = 0,
+        artifact_id: str | None = None,
+        factor_key: str | None = None,
+        context_fingerprint: str | None = None,
+        data_version: str = "v1",
     ) -> dict[str, Any]:
-        """Stage a chunk of (trade_time, symbol, value, is_valid) long rows via COPY."""
+        """Stage a chunk of (trading_time, instrument, value, is_valid) long rows via COPY."""
         task = str(uuid.UUID(task_id))
         token = str(uuid.UUID(lease_token))
         if attempt < 1 or ordinal < 0:
             raise ValueError("Invalid factor-value staging attempt or ordinal")
         batch = list(rows)
         payload_bytes = json.dumps(
-            [(str(t), str(s), None if (v is None or (isinstance(v, float) and math.isnan(v))) else float(v), bool(ok))
-             for t, s, v, ok in batch],
+            [
+                (str(t), str(s), None if (v is None or (isinstance(v, float) and math.isnan(v))) else float(v), bool(ok))
+                for t, s, v, ok in batch
+            ],
             separators=(",", ":"),
         ).encode("utf-8")
         sha = hashlib.sha256(payload_bytes).hexdigest()
+
+        if artifact_id is None:
+            fk = factor_key or f"task:{task}:attempt:{attempt}"
+            fp = context_fingerprint or f"task_ctx:{task}"
+            artifact_id, _ = self.find_or_create_artifact(fk, fp, data_version=data_version)
+        else:
+            artifact_id = str(uuid.UUID(artifact_id))
 
         with transaction(self.connection) as conn:
             _lease(conn, task, attempt, token)
@@ -93,23 +178,22 @@ class ValueStore:
             if existing is not None:
                 if existing != (len(batch), sha):
                     raise ValueError("Conflicting retry of factor-value chunk")
-                return {"valid": True, "count": len(batch), "sha256": sha}
+                return {"valid": True, "count": len(batch), "sha256": sha, "artifact_id": artifact_id}
 
             if batch:
                 copy_sql = (
-                    "COPY cn_stock_factor_values(task_id,attempt,trade_time,symbol,value,is_valid) FROM STDIN"
+                    "COPY cn_stock_factor_values(artifact_id,trading_time,instrument,value,is_valid) FROM STDIN"
                 )
                 used_copy = False
                 if hasattr(conn, "cursor"):
                     cur = conn.cursor()
                     if hasattr(cur, "copy"):
                         with cur.copy(copy_sql) as copy:
-                            for trade_time, symbol, val, is_valid in batch:
+                            for trading_time, instrument, val, is_valid in batch:
                                 line = "\t".join((
-                                    _copy_escape(task),
-                                    _copy_escape(attempt),
-                                    _copy_escape(trade_time),
-                                    _copy_escape(symbol),
+                                    _copy_escape(artifact_id),
+                                    _copy_escape(trading_time),
+                                    _copy_escape(instrument),
                                     _copy_escape(val),
                                     _copy_escape(bool(is_valid)),
                                 )) + "\n"
@@ -117,31 +201,33 @@ class ValueStore:
                         used_copy = True
                 if not used_copy:
                     insert_sql = (
-                        "INSERT INTO cn_stock_factor_values(task_id,attempt,trade_time,symbol,value,is_valid) "
-                        "VALUES(%s,%s,%s,%s,%s,%s) "
-                        "ON CONFLICT(task_id,attempt,trade_time,symbol) DO UPDATE "
+                        "INSERT INTO cn_stock_factor_values(artifact_id,trading_time,instrument,value,is_valid) "
+                        "VALUES(%s,%s,%s,%s,%s) "
+                        "ON CONFLICT(artifact_id,trading_time,instrument) DO UPDATE "
                         "SET value=excluded.value,is_valid=excluded.is_valid"
                     )
-                    for trade_time, symbol, val, is_valid in batch:
+                    for trading_time, instrument, val, is_valid in batch:
                         clean_val = None if (val is None or (isinstance(val, float) and math.isnan(val))) else float(val)
-                        conn.execute(insert_sql, (task, attempt, trade_time, symbol, clean_val, bool(is_valid)))
+                        conn.execute(insert_sql, (artifact_id, trading_time, instrument, clean_val, bool(is_valid)))
 
             conn.execute(
                 "INSERT INTO factor_value_upload_chunks(task_id,attempt,ordinal,row_count,sha256) "
                 "VALUES(%s,%s,%s,%s,%s)",
                 (task, attempt, ordinal, len(batch), sha),
             )
-        return {"valid": True, "count": len(batch), "sha256": sha}
+        return {"valid": True, "count": len(batch), "sha256": sha, "artifact_id": artifact_id}
 
-    def finalize(self, request):
+    def finalize(self, request, *, artifact_id: str | None = None):
         task = str(uuid.UUID(request.task_id))
         token = str(uuid.UUID(request.lease_token))
         if request.attempt < 1 or request.expected_count < 0:
             raise ValueError("Invalid publication attempt/count")
+        req_art = artifact_id or getattr(request, "artifact_id", None)
         with transaction(self.connection) as conn:
             _lease(conn, task, request.attempt, token, completed=True)
             existing = conn.execute(
-                "SELECT attempt,row_count,sha256,receipt,storage_format FROM factor_value_publications WHERE task_id=%s",
+                "SELECT attempt,row_count,sha256,receipt,storage_format,artifact_id "
+                "FROM factor_value_publications WHERE task_id=%s",
                 (task,),
             ).fetchone()
             if existing and existing[0] == request.attempt:
@@ -149,7 +235,24 @@ class ValueStore:
                     raise ValueError("Unsupported result publication format")
                 if existing[1:3] != (request.expected_count, request.sha256):
                     raise ValueError("Conflicting publication retry")
-                return _receipt_reply(valid=True, count=existing[1], sha256=existing[2], receipt=str(existing[3]))
+                return _receipt_reply(
+                    valid=True,
+                    count=existing[1],
+                    sha256=existing[2],
+                    receipt=str(existing[3]),
+                    artifact_id=str(existing[5]),
+                )
+
+            if req_art is None:
+                row = conn.execute(
+                    "SELECT artifact_id FROM factor_artifacts WHERE factor_key=%s AND context_fingerprint=%s",
+                    (f"task:{task}:attempt:{request.attempt}", f"task_ctx:{task}"),
+                ).fetchone()
+                if row is None:
+                    raise ValueError("Factor artifact not found for task finalization")
+                req_art = str(row[0])
+            else:
+                req_art = str(uuid.UUID(req_art))
 
             chunks = conn.execute(
                 "SELECT ordinal,row_count,sha256 FROM factor_value_upload_chunks "
@@ -165,8 +268,8 @@ class ValueStore:
 
             actual = int(
                 conn.execute(
-                    "SELECT count(*) FROM cn_stock_factor_values WHERE task_id=%s AND attempt=%s",
-                    (task, request.attempt),
+                    "SELECT count(*) FROM cn_stock_factor_values WHERE artifact_id=%s",
+                    (req_art,),
                 ).fetchone()[0]
             )
             if (
@@ -180,23 +283,26 @@ class ValueStore:
             receipt = uuid.uuid4()
             final_sha = request.sha256 or digest.hexdigest()
             conn.execute(
-                "INSERT INTO factor_value_publications(task_id,attempt,row_count,sha256,receipt,storage_format) "
-                "VALUES(%s,%s,%s,%s,%s,%s) "
-                "ON CONFLICT(task_id) DO UPDATE SET attempt=excluded.attempt,row_count=excluded.row_count,"
-                "sha256=excluded.sha256,receipt=excluded.receipt,storage_format=excluded.storage_format,created_at=now()",
-                (task, request.attempt, total, final_sha, receipt, LONG_TABLE_FORMAT),
+                "UPDATE factor_artifacts SET row_count=%s,sha256=%s,is_finalized=true WHERE artifact_id=%s",
+                (total, final_sha, req_art),
             )
             conn.execute(
-                "DELETE FROM cn_stock_factor_values WHERE task_id=%s AND attempt<>%s",
-                (task, request.attempt),
+                "INSERT INTO factor_value_publications("
+                "task_id,artifact_id,attempt,row_count,sha256,receipt,storage_format"
+                ") VALUES(%s,%s,%s,%s,%s,%s,%s) "
+                "ON CONFLICT(task_id) DO UPDATE SET artifact_id=excluded.artifact_id,attempt=excluded.attempt,"
+                "row_count=excluded.row_count,sha256=excluded.sha256,receipt=excluded.receipt,"
+                "storage_format=excluded.storage_format,created_at=now()",
+                (task, req_art, request.attempt, total, final_sha, receipt, LONG_TABLE_FORMAT),
             )
-        return _receipt_reply(valid=True, count=total, sha256=final_sha, receipt=str(receipt))
+        return _receipt_reply(valid=True, count=total, sha256=final_sha, receipt=str(receipt), artifact_id=req_art)
 
     def verify(self, request):
         with transaction(self.connection) as conn:
             _lease(conn, request.task_id, request.attempt, request.lease_token, completed=True)
             row = conn.execute(
-                "SELECT attempt,row_count,sha256,receipt,storage_format FROM factor_value_publications WHERE task_id=%s",
+                "SELECT attempt,row_count,sha256,receipt,storage_format,artifact_id "
+                "FROM factor_value_publications WHERE task_id=%s",
                 (request.task_id,),
             ).fetchone()
             valid = (
@@ -212,6 +318,7 @@ class ValueStore:
                 count=row[1] if row else 0,
                 sha256=row[2] if row else "",
                 receipt=str(row[3]) if row else "",
+                artifact_id=str(row[5]) if row else "",
             )
 
     def visible_version(self, task: str) -> int:
@@ -233,20 +340,20 @@ class ValueStore:
             raise ValueError("Invalid pagination")
         with transaction(self.connection, readonly=True) as conn:
             publication = conn.execute(
-                "SELECT attempt,storage_format FROM factor_value_publications WHERE task_id=%s", (task,)
+                "SELECT artifact_id,storage_format FROM factor_value_publications WHERE task_id=%s", (task,)
             ).fetchone()
             if publication is None or publication[1] != LONG_TABLE_FORMAT:
                 raise ValueError("Task has no current long-table factor publication")
-            attempt = publication[0]
+            artifact_id = str(publication[0])
             rows = conn.execute(
-                "SELECT trade_time,symbol,value,is_valid FROM cn_stock_factor_values "
-                "WHERE task_id=%s AND attempt=%s ORDER BY trade_time,symbol OFFSET %s LIMIT %s",
-                (task, attempt, offset, limit),
+                "SELECT trading_time,instrument,value,is_valid FROM cn_stock_factor_values "
+                "WHERE artifact_id=%s ORDER BY trading_time,instrument OFFSET %s LIMIT %s",
+                (artifact_id, offset, limit),
             ).fetchall()
         return [
             {
-                "trade_time": r[0].isoformat() if hasattr(r[0], "isoformat") else str(r[0]),
-                "symbol": str(r[1]),
+                "trading_time": r[0].isoformat() if hasattr(r[0], "isoformat") else str(r[0]),
+                "instrument": str(r[1]),
                 "value": None if r[2] is None else float(r[2]),
                 "is_valid": bool(r[3]),
             }

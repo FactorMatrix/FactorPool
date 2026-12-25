@@ -49,7 +49,7 @@ ALTER TABLE research_results ALTER COLUMN result SET COMPRESSION lz4;
 CREATE INDEX IF NOT EXISTS research_tasks_status_idx ON research_tasks(status, created_at);
 CREATE INDEX IF NOT EXISTS research_tasks_lease_idx ON research_tasks(lease_expires_at) WHERE status IN ('RUNNING','CANCELLING');
 
--- Immutable market snapshot catalog metadata (external data uses long-table storage;
+-- Immutable market snapshot catalog metadata (external data uses FQDB-aligned long-table storage;
 -- derived returns and dynamic forward adjustments are computed on-the-fly in C++20).
 CREATE TABLE IF NOT EXISTS market_snapshots (
   id text PRIMARY KEY,
@@ -64,12 +64,12 @@ CREATE TABLE IF NOT EXISTS market_snapshots (
 );
 CREATE INDEX IF NOT EXISTS market_snapshots_created_idx ON market_snapshots(created_at DESC, id);
 
--- Standard relational long table for CN daily bars (replaces legacy bytea matrix blocks).
--- Supports PostgreSQL COPY bulk writes and range/symbol queries without matrix blobs.
+-- Authoritative relational long table for CN A-share daily bars (replaces legacy bytea matrices).
+-- Column naming aligns with FreeQuantDB (`trading_date`, `instrument`).
 CREATE TABLE IF NOT EXISTS cn_stock_daily_bar (
   snapshot_id text NOT NULL REFERENCES market_snapshots(id) ON DELETE CASCADE,
-  trade_date date NOT NULL,
-  symbol text NOT NULL,
+  trading_date date NOT NULL,
+  instrument text NOT NULL,
   open double precision,
   high double precision,
   low double precision,
@@ -79,20 +79,20 @@ CREATE TABLE IF NOT EXISTS cn_stock_daily_bar (
   amount double precision,
   adj_factor double precision,
   is_suspended boolean NOT NULL DEFAULT false,
-  PRIMARY KEY (snapshot_id, trade_date, symbol)
+  PRIMARY KEY (snapshot_id, trading_date, instrument)
 );
-CREATE INDEX IF NOT EXISTS cn_stock_daily_bar_sym_date_idx
-  ON cn_stock_daily_bar (snapshot_id, symbol, trade_date);
+CREATE INDEX IF NOT EXISTS cn_stock_daily_bar_inst_date_idx
+  ON cn_stock_daily_bar (snapshot_id, instrument, trading_date);
 
--- Generalized multi-market / multi-asset / multi-frequency bar long table for
--- future intraday, futures, crypto, or cross-market extensions.
+-- Non-overlapping multi-market / multi-asset / intraday bar long table.
+-- CN EQUITY 1d bars live exclusively in `cn_stock_daily_bar`.
 CREATE TABLE IF NOT EXISTS market_bar_long (
   snapshot_id text NOT NULL REFERENCES market_snapshots(id) ON DELETE CASCADE,
   market text NOT NULL,
   asset_class text NOT NULL,
   freq text NOT NULL,
-  trade_time timestamptz NOT NULL,
-  symbol text NOT NULL,
+  trading_time timestamptz NOT NULL,
+  instrument text NOT NULL,
   open double precision,
   high double precision,
   low double precision,
@@ -101,14 +101,47 @@ CREATE TABLE IF NOT EXISTS market_bar_long (
   volume double precision,
   amount double precision,
   extra jsonb NOT NULL DEFAULT '{}'::jsonb,
-  PRIMARY KEY (snapshot_id, market, asset_class, freq, trade_time, symbol)
+  CHECK (NOT (market = 'CN' AND asset_class = 'EQUITY' AND freq = '1d')),
+  PRIMARY KEY (snapshot_id, market, asset_class, freq, trading_time, instrument)
 );
-CREATE INDEX IF NOT EXISTS market_bar_long_sym_time_idx
-  ON market_bar_long (snapshot_id, symbol, trade_time);
+CREATE INDEX IF NOT EXISTS market_bar_long_inst_time_idx
+  ON market_bar_long (snapshot_id, instrument, trading_time);
 
--- Factor value publication receipts and upload chunk tracking (transactional fencing).
+-- Content-addressed factor artifacts decoupled from individual backtest tasks.
+-- Multiple backtest tasks (sweeping delay/decay/neutralization/truncation) share
+-- a single materialized factor artifact identified by (factor_key, context_fingerprint).
+CREATE TABLE IF NOT EXISTS factor_artifacts (
+  artifact_id uuid PRIMARY KEY,
+  factor_key text NOT NULL,
+  context_fingerprint text NOT NULL,
+  data_version text NOT NULL,
+  row_count bigint NOT NULL DEFAULT 0,
+  sha256 text NOT NULL DEFAULT '',
+  storage_format text NOT NULL DEFAULT 'long-table-v2',
+  is_finalized boolean NOT NULL DEFAULT false,
+  created_at timestamptz NOT NULL DEFAULT now(),
+  UNIQUE (factor_key, context_fingerprint)
+);
+CREATE INDEX IF NOT EXISTS factor_artifacts_version_idx
+  ON factor_artifacts (data_version, created_at DESC);
+
+-- Standard relational long table for materialized factor values, keyed by artifact_id
+-- rather than task_id so identical factor outputs are generated and stored once.
+CREATE TABLE IF NOT EXISTS cn_stock_factor_values (
+  artifact_id uuid NOT NULL REFERENCES factor_artifacts(artifact_id) ON DELETE CASCADE,
+  trading_time timestamptz NOT NULL,
+  instrument text NOT NULL,
+  value double precision,
+  is_valid boolean NOT NULL DEFAULT true,
+  PRIMARY KEY (artifact_id, trading_time, instrument)
+);
+CREATE INDEX IF NOT EXISTS cn_stock_factor_values_inst_time_idx
+  ON cn_stock_factor_values (artifact_id, instrument, trading_time);
+
+-- Task-to-artifact publication receipts (transactional fencing per backtest task).
 CREATE TABLE IF NOT EXISTS factor_value_publications (
-  task_id uuid PRIMARY KEY REFERENCES research_tasks(id),
+  task_id uuid PRIMARY KEY REFERENCES research_tasks(id) ON DELETE CASCADE,
+  artifact_id uuid NOT NULL REFERENCES factor_artifacts(artifact_id),
   attempt bigint NOT NULL,
   row_count bigint NOT NULL,
   sha256 text NOT NULL,
@@ -116,25 +149,14 @@ CREATE TABLE IF NOT EXISTS factor_value_publications (
   created_at timestamptz NOT NULL DEFAULT now(),
   storage_format text NOT NULL DEFAULT 'long-table-v2'
 );
+CREATE INDEX IF NOT EXISTS factor_value_publications_artifact_idx
+  ON factor_value_publications (artifact_id);
 
 CREATE TABLE IF NOT EXISTS factor_value_upload_chunks (
-  task_id uuid NOT NULL REFERENCES research_tasks(id),
+  task_id uuid NOT NULL REFERENCES research_tasks(id) ON DELETE CASCADE,
   attempt bigint NOT NULL,
   ordinal bigint NOT NULL,
   row_count bigint NOT NULL,
   sha256 text NOT NULL,
   PRIMARY KEY (task_id, attempt, ordinal)
 );
-
--- Standard relational long table for published factor values (replaces bytea matrix chunks).
-CREATE TABLE IF NOT EXISTS cn_stock_factor_values (
-  task_id uuid NOT NULL REFERENCES research_tasks(id) ON DELETE CASCADE,
-  attempt bigint NOT NULL,
-  trade_time timestamptz NOT NULL,
-  symbol text NOT NULL,
-  value double precision,
-  is_valid boolean NOT NULL DEFAULT true,
-  PRIMARY KEY (task_id, attempt, trade_time, symbol)
-);
-CREATE INDEX IF NOT EXISTS cn_stock_factor_values_sym_time_idx
-  ON cn_stock_factor_values (task_id, attempt, symbol, trade_time);

@@ -3,6 +3,8 @@
 Replaces legacy bytea matrix block storage (`market_matrix_blocks`, `cn_stock_daily_bar` bytea,
 `cn_stock_daily_return`, `cn_stock_daily_adj_factor`). Derived series (returns, dynamic forward
 adjustments) are computed on-the-fly in C++20 rather than persisted in PostgreSQL.
+
+Column naming aligns with FreeQuantDB (`trading_date`, `trading_time`, `instrument`).
 """
 from __future__ import annotations
 
@@ -16,8 +18,8 @@ from . import transaction
 LONG_TABLE_STORAGE_FORMAT = "long-table-v2"
 
 DAILY_BAR_COLUMNS = (
-    "trade_date",
-    "symbol",
+    "trading_date",
+    "instrument",
     "open",
     "high",
     "low",
@@ -129,13 +131,14 @@ class PostgresMarketSource:
         symbols: Sequence[str] | None = None,
         dates: Sequence[str] | None = None,
     ) -> int:
-        """Bulk-write long-table daily bars using PostgreSQL COPY (with INSERT fallback)."""
+        """Bulk-write CN daily long-table bars using PostgreSQL COPY (with idempotent INSERT fallback)."""
         row_list = list(rows)
         sym_set = sorted({str(r[1]) for r in row_list}) if symbols is None else list(symbols)
         date_set = sorted({str(r[0]) for r in row_list}) if dates is None else list(dates)
         snap_manifest = dict(manifest or {})
         snap_manifest["storage_format"] = LONG_TABLE_STORAGE_FORMAT
         snap_manifest["row_count"] = len(row_list)
+        snap_manifest["column_naming"] = "fqdb-v6"
 
         with transaction(self.connection) as conn:
             conn.execute(
@@ -158,7 +161,7 @@ class PostgresMarketSource:
                 return 0
             copy_sql = (
                 "COPY cn_stock_daily_bar("
-                "snapshot_id,trade_date,symbol,open,high,low,close,prev_close,volume,amount,adj_factor,is_suspended"
+                "snapshot_id,trading_date,instrument,open,high,low,close,prev_close,volume,amount,adj_factor,is_suspended"
                 ") FROM STDIN"
             )
             if hasattr(conn, "cursor"):
@@ -170,18 +173,67 @@ class PostgresMarketSource:
                             copy.write(line)
                     self.stats["pg_rows"] += len(row_list)
                     return len(row_list)
-            # Fallback for drivers/mocks without psycopg3 cursor.copy()
             insert_sql = (
                 "INSERT INTO cn_stock_daily_bar("
-                "snapshot_id,trade_date,symbol,open,high,low,close,prev_close,volume,amount,adj_factor,is_suspended"
+                "snapshot_id,trading_date,instrument,open,high,low,close,prev_close,volume,amount,adj_factor,is_suspended"
                 ") VALUES(%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s) "
-                "ON CONFLICT(snapshot_id,trade_date,symbol) DO UPDATE SET "
+                "ON CONFLICT(snapshot_id,trading_date,instrument) DO UPDATE SET "
                 "open=excluded.open,high=excluded.high,low=excluded.low,close=excluded.close,"
                 "prev_close=excluded.prev_close,volume=excluded.volume,amount=excluded.amount,"
                 "adj_factor=excluded.adj_factor,is_suspended=excluded.is_suspended"
             )
             for r in row_list:
                 conn.execute(insert_sql, (snapshot_id, *r))
+            self.stats["pg_rows"] += len(row_list)
+            return len(row_list)
+
+    def write_multi_market_bars_copy(
+        self,
+        snapshot_id: str,
+        market: str,
+        asset_class: str,
+        freq: str,
+        rows: Iterable[Sequence[Any]],
+    ) -> int:
+        """Bulk-write non-daily / multi-market bars into `market_bar_long` (rejects CN EQUITY 1d overlap)."""
+        if market == "CN" and asset_class == "EQUITY" and freq == "1d":
+            raise ValueError("CN EQUITY 1d bars must be written to cn_stock_daily_bar via write_daily_bars_copy()")
+        row_list = list(rows)
+        if not row_list:
+            return 0
+        with transaction(self.connection) as conn:
+            copy_sql = (
+                "COPY market_bar_long("
+                "snapshot_id,market,asset_class,freq,trading_time,instrument,"
+                "open,high,low,close,prev_close,volume,amount,extra"
+                ") FROM STDIN"
+            )
+            if hasattr(conn, "cursor"):
+                cur = conn.cursor()
+                if hasattr(cur, "copy"):
+                    with cur.copy(copy_sql) as copy:
+                        for r in row_list:
+                            extra = r[9] if len(r) > 9 else "{}"
+                            if not isinstance(extra, str):
+                                extra = json.dumps(extra)
+                            vals = [snapshot_id, market, asset_class, freq, *r[:9], extra]
+                            copy.write("\t".join(_copy_escape(v) for v in vals) + "\n")
+                    self.stats["pg_rows"] += len(row_list)
+                    return len(row_list)
+            insert_sql = (
+                "INSERT INTO market_bar_long("
+                "snapshot_id,market,asset_class,freq,trading_time,instrument,"
+                "open,high,low,close,prev_close,volume,amount,extra"
+                ") VALUES(%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s) "
+                "ON CONFLICT(snapshot_id,market,asset_class,freq,trading_time,instrument) DO UPDATE SET "
+                "open=excluded.open,high=excluded.high,low=excluded.low,close=excluded.close,"
+                "prev_close=excluded.prev_close,volume=excluded.volume,amount=excluded.amount,extra=excluded.extra"
+            )
+            for r in row_list:
+                extra = r[9] if len(r) > 9 else "{}"
+                if not isinstance(extra, str):
+                    extra = json.dumps(extra)
+                conn.execute(insert_sql, (snapshot_id, market, asset_class, freq, *r[:9], extra))
             self.stats["pg_rows"] += len(row_list)
             return len(row_list)
 
@@ -200,22 +252,22 @@ class PostgresMarketSource:
             if f not in NUMERIC_BAR_FIELDS and f != "is_suspended":
                 raise ValueError(f"Unsupported daily bar column: {f}")
 
-        cols = ("trade_date", "symbol") + req_fields
+        cols = ("trading_date", "instrument") + req_fields
         clauses = ["snapshot_id=%s"]
         params: list[Any] = [snapshot_id]
         if start_date is not None:
-            clauses.append("trade_date >= %s")
+            clauses.append("trading_date >= %s")
             params.append(start_date)
         if end_date is not None:
-            clauses.append("trade_date <= %s")
+            clauses.append("trading_date <= %s")
             params.append(end_date)
         if symbols:
-            clauses.append("symbol = ANY(%s)")
+            clauses.append("instrument = ANY(%s)")
             params.append(list(symbols))
 
         sql = (
             f"SELECT {', '.join(cols)} FROM cn_stock_daily_bar "
-            f"WHERE {' AND '.join(clauses)} ORDER BY trade_date, symbol"
+            f"WHERE {' AND '.join(clauses)} ORDER BY trading_date, instrument"
         )
         with transaction(self.connection, readonly=True) as conn:
             rows = conn.execute(sql, tuple(params)).fetchall()
@@ -226,8 +278,8 @@ class PostgresMarketSource:
         out: dict[str, list[Any]] = {c: [] for c in cols}
         nan = float("nan")
         for row in rows:
-            out["trade_date"].append(row[0].isoformat() if hasattr(row[0], "isoformat") else str(row[0]))
-            out["symbol"].append(str(row[1]))
+            out["trading_date"].append(row[0].isoformat() if hasattr(row[0], "isoformat") else str(row[0]))
+            out["instrument"].append(str(row[1]))
             for idx, field in enumerate(req_fields, start=2):
                 val = row[idx]
                 if field == "is_suspended":
