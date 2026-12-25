@@ -30,6 +30,7 @@ class PythonIndicator:
         self._current: IndicatorDataPoint | None = None
         self._previous: IndicatorDataPoint | None = None
         self._warm_up_period: int | None = None
+        self._initial_user_state: dict[str, Any] | None = None
 
     # --- Unified C++20 Operator namespaces ---
     @property
@@ -213,6 +214,45 @@ class PythonIndicator:
             self._samples = cnt
         return cnt
 
+    _INTERNAL_ATTRS = frozenset({
+        "_value", "_ready", "_samples", "_scope_samples", "_scope_ready",
+        "_active_scope", "_registered_consolidators", "_op_runtime",
+        "_current", "_previous", "_warm_up_period", "_initial_user_state",
+        "_declared_warmup",
+    })
+
+    def _snapshot_user_state(self) -> None:
+        """Snapshot user-defined attributes right after __init__ for clean ex-div replay."""
+        if self._initial_user_state is not None:
+            return
+        snap: dict[str, Any] = {}
+        for k, v in self.__dict__.items():
+            if k in self._INTERNAL_ATTRS:
+                continue
+            try:
+                snap[k] = deepcopy(v)
+            except Exception:
+                snap[k] = v
+        self._initial_user_state = snap
+
+    def _has_custom_python_state(self) -> bool:
+        """Return True if user code added or mutated custom attributes after __init__."""
+        if self._initial_user_state is None:
+            return False
+        cur_keys = {k for k in self.__dict__ if k not in self._INTERNAL_ATTRS}
+        if cur_keys != set(self._initial_user_state.keys()):
+            return True
+        for k, init_v in self._initial_user_state.items():
+            cur_v = self.__dict__.get(k)
+            if cur_v is init_v:
+                continue
+            if isinstance(cur_v, (int, float, str, bool, type(None))) and isinstance(init_v, (int, float, str, bool, type(None))):
+                if cur_v != init_v:
+                    return True
+            else:
+                return True
+        return False
+
     def _reset_runtime(self) -> None:
         self._value = float("nan")
         self._ready = False
@@ -225,6 +265,15 @@ class PythonIndicator:
         self._native_ctx.reset()
         for cons, _ in self._registered_consolidators:
             cons.reset()
+        if self._initial_user_state is not None:
+            for k in list(self.__dict__.keys()):
+                if k not in self._INTERNAL_ATTRS and k not in self._initial_user_state:
+                    del self.__dict__[k]
+            for k, v in self._initial_user_state.items():
+                try:
+                    self.__dict__[k] = deepcopy(v)
+                except Exception:
+                    self.__dict__[k] = v
 
     def reset(self) -> None:
         self._reset_runtime()

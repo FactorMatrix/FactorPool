@@ -252,6 +252,8 @@ class _DynamicForwardAdjuster:
         self._hist_q: list[np.ndarray] = []
         self._hist_seg: list[np.ndarray] = []
         self.exdiv_replay_count: int = 0
+        self.exdiv_inplace_count: int = 0
+        self._last_transition: tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray] | None = None
 
         if precomputed_adjustment is not None:
             self._ingest_precomputed(precomputed_adjustment)
@@ -416,12 +418,35 @@ class _DynamicForwardAdjuster:
         if new_q is None or new_seg is None:
             self._current_day_id = day_id
             return False, None, None
+        old_q = self._current_q
+        old_seg = self._current_seg
         needs_replay = (
-            self._current_q is not None
-            and self._current_seg is not None
+            old_q is not None
+            and old_seg is not None
             and (len(self._hist_ts) > 0 or has_prior_bars)
-            and self._has_basis_changed(self._current_q, self._current_seg, new_q, new_seg)
+            and self._has_basis_changed(old_q, old_seg, new_q, new_seg)
         )
+        if needs_replay and old_q is not None and old_seg is not None:
+            reset_full = (
+                (old_seg != new_seg)
+                | (old_seg < 0)
+                | (new_seg < 0)
+                | (~np.isfinite(old_q))
+                | (~np.isfinite(new_q))
+                | (old_q <= 0.0)
+                | (new_q <= 0.0)
+            )
+            with np.errstate(divide="ignore", invalid="ignore"):
+                ratio = np.where(reset_full, 1.0, new_q / old_q)
+            scaled_mask = (~reset_full) & (np.abs(ratio - 1.0) > 1e-12)
+            changed_cols = np.flatnonzero(reset_full | scaled_mask)
+            p_scales = np.where(reset_full[changed_cols], 1.0, ratio[changed_cols]).astype(np.float64, copy=False)
+            with np.errstate(divide="ignore", invalid="ignore"):
+                v_scales = np.where(reset_full[changed_cols], 1.0, 1.0 / ratio[changed_cols]).astype(np.float64, copy=False)
+            reset_sub = reset_full[changed_cols]
+            self._last_transition = (changed_cols, p_scales, v_scales, reset_sub, reset_full, old_q, new_q)
+        else:
+            self._last_transition = None
         self._current_day_id = day_id
         self._current_q = new_q
         self._current_seg = new_seg
@@ -542,6 +567,8 @@ class FactorComputeEngine:
         global_bar_idx: int,
         n_s: int,
         is_primary_scope: bool,
+        *,
+        track_degrees: bool = False,
     ) -> tuple[bool, np.ndarray | None, bool, bool]:
         """Invoke a single handler with scope-isolated C++20 operator state.
 
@@ -550,6 +577,20 @@ class FactorComputeEngine:
         ind = self.indicator
         if hasattr(ind, "_begin_step"):
             ind._begin_step(scope_id, time_ns=time_ns)
+        if track_degrees and hasattr(ind, "_native_ctx"):
+            deg_map: dict[int, int] = {}
+            refs = []
+            for alias, arr in frame_input._fields.items():
+                if isinstance(arr, np.ndarray):
+                    if alias in _PRICE_ADJ_FIELDS:
+                        deg_map[id(arr)] = 1
+                    elif alias in _VOLUME_ADJ_FIELDS:
+                        deg_map[id(arr)] = -1
+                    else:
+                        deg_map[id(arr)] = 0
+                    refs.append(arr)
+            if deg_map:
+                ind._native_ctx.register_step_fields(deg_map, refs)
         if hasattr(ind, "_record_scope_sample"):
             scope_samples = ind._record_scope_sample(scope_id)
         else:
@@ -587,6 +628,48 @@ class FactorComputeEngine:
             vec = _extract_indicator_vector(getattr(ind, "value", None), n_s)
             return True, vec, became_ready_now, is_ready_now
         return False, None, became_ready_now, is_ready_now
+
+    def _apply_exdiv_adjustment(
+        self,
+        consolidators: list[tuple[BaseConsolidator, Callable]],
+        primary_indices: set[int],
+        panel_meta: FactorPanel,
+        basis_q: np.ndarray,
+        basis_seg: np.ndarray,
+    ) -> None:
+        """Apply C++20 in-place column-selective state rescaling when mathematically exact,
+        falling back to C++ adjust_window + full state-restored replay for non-linear or
+        arbitrary custom Python stateful indicators."""
+        assert self._adjuster is not None
+        ind = self.indicator
+        trans = self._adjuster._last_transition
+        native_ctx = getattr(ind, "_native_ctx", None)
+        ctx_ok = (native_ctx is not None) and bool(getattr(native_ctx, "can_inplace_rescale", False))
+        has_custom = hasattr(ind, "_has_custom_python_state") and ind._has_custom_python_state()
+        hook = getattr(ind, "on_forward_adjust", None)
+        has_hook = callable(hook)
+        cons_ok = True
+        if consolidators:
+            for cons, _ in consolidators:
+                if getattr(cons, "_panel_carry", None) is not None or getattr(cons, "_carry", None) is not None:
+                    cons_ok = False
+                    break
+
+        if trans is not None and ctx_ok and (not has_custom or has_hook) and cons_ok:
+            changed_cols, p_scales, v_scales, reset_sub, reset_full, old_q, new_q = trans
+            if len(changed_cols) > 0:
+                native_ctx.rescale_columns(changed_cols, p_scales, v_scales, reset_sub)
+                if has_hook:
+                    n_s = panel_meta.n_symbols
+                    p_full = np.ones(n_s, dtype=np.float64)
+                    v_full = np.ones(n_s, dtype=np.float64)
+                    p_full[changed_cols] = p_scales
+                    v_full[changed_cols] = v_scales
+                    hook(p_full, v_full, reset_full)
+                self._adjuster.exdiv_inplace_count += 1
+            return
+
+        self._replay_adjusted_history(consolidators, primary_indices, panel_meta, basis_q, basis_seg)
 
     def _replay_adjusted_history(
         self,
@@ -719,6 +802,7 @@ class FactorComputeEngine:
                     global_offset + base_t_idx,
                     n_s,
                     cons_idx in primary_indices,
+                    track_degrees=bool(self._adjuster is not None and self._adjuster.enabled),
                 )
                 if became_ready and warmup_completed_bar < 0:
                     warmup_completed_bar = global_offset + base_t_idx
@@ -792,16 +876,22 @@ class FactorComputeEngine:
             pd_ts = pd.to_datetime(panel.timestamps)
             ts_ns = panel.timestamps.astype("int64")
             sym_list = list(panel.symbols)
+            native_ctx = getattr(ind, "_native_ctx", None)
+            cached_mw = int(native_ctx.max_window) if native_ctx is not None else 1
             for t_idx in range(n_t):
                 day_id = int(bar_day_ids[t_idx])
                 if adj_active:
-                    # Dynamically widen window if native_ctx discovered a larger operator window
-                    dyn_win = compute_warmup_bars(ind, consolidators, base_frequency=panel.frequency)
-                    if dyn_win > self._adjuster.window_bars:
-                        self._adjuster.window_bars = dyn_win
-                    needs_replay, basis_q, basis_seg = self._adjuster.check_day_transition(day_id)
+                    if native_ctx is not None:
+                        cur_mw = int(native_ctx.max_window)
+                        if cur_mw > cached_mw:
+                            cached_mw = cur_mw
+                            if cur_mw > self._adjuster.window_bars:
+                                self._adjuster.window_bars = cur_mw
+                    needs_replay, basis_q, basis_seg = self._adjuster.check_day_transition(
+                        day_id, has_prior_bars=(t_idx > 0 or global_offset > 0)
+                    )
                     if needs_replay and basis_q is not None and basis_seg is not None:
-                        self._replay_adjusted_history(
+                        self._apply_exdiv_adjustment(
                             consolidators, set(), panel, basis_q, basis_seg
                         )
 
@@ -816,6 +906,7 @@ class FactorComputeEngine:
                     global_offset + t_idx,
                     n_s,
                     True,
+                    track_degrees=adj_active,
                 )
                 if became_ready and warmup_completed_bar < 0:
                     warmup_completed_bar = global_offset + t_idx
@@ -930,8 +1021,8 @@ class FactorComputeEngine:
                                 int(bar_day_ids[t_idx]),
                                 row_fields,
                             )
-                    # Replay adjusted history window in C++20 before the ex-dividend day
-                    self._replay_adjusted_history(
+                    # Apply C++20 in-place rescaling (or fallback replay) before the ex-dividend day
+                    self._apply_exdiv_adjustment(
                         consolidators, primary_indices, panel, basis_q, basis_seg
                     )
                     run_start = day_bar_start
@@ -1018,6 +1109,8 @@ class FactorComputeEngine:
         """
         t_total_start = time.perf_counter()
         ind = self.indicator
+        if hasattr(ind, "_snapshot_user_state"):
+            ind._snapshot_user_state()
         if hasattr(ind, "_reset_runtime"):
             ind._reset_runtime()
         self._adjuster = None
@@ -1338,6 +1431,40 @@ def compute_factor_streaming(
     )
 
 
+def resolve_auto_chunk_days(
+    start_date: str | None,
+    end_date: str | None,
+    frequency: str,
+    explicit_chunk_days: int | None = None,
+) -> int | None:
+    """Automatically select a safe streaming chunk size for long-term intraday tasks.
+
+    - Respects explicit ``chunk_days > 0`` when provided.
+    - Leaves daily/weekly/monthly tasks in single-pass mode unless explicitly chunked.
+    - Automatically streams intraday tasks spanning long horizons so 1y/10y minute
+      backtests never require manual ``chunk_days`` configuration to stay within RAM.
+    """
+    if explicit_chunk_days is not None:
+        val = int(explicit_chunk_days)
+        return val if val > 0 else None
+    freq = str(frequency or "1d").strip().lower()
+    if freq in ("1d", "d", "daily", "day", "1w", "w", "weekly", "1m_cal", "monthly"):
+        return None
+    if not start_date or not end_date:
+        return None
+    try:
+        span_days = (pd.Timestamp(end_date) - pd.Timestamp(start_date)).days + 1
+    except Exception:
+        return None
+    if span_days <= 0:
+        return None
+    if freq in ("1m", "1min", "minute", "min"):
+        return 20 if span_days > 35 else None
+    if freq in ("2m", "3m", "5m", "5min", "10m", "15m", "15min", "30m", "30min", "60m", "1h"):
+        return 60 if span_days > 120 else None
+    return 30 if span_days > 60 else None
+
+
 def compute_factor(
     indicator_or_cls: Any,
     settings: dict[str, Any],
@@ -1387,11 +1514,17 @@ def compute_factor(
         base_frequency=base_freq,
         session_profile=market,
     )
-    if chunk_days is not None and int(chunk_days) > 0:
+    eff_chunk_days = resolve_auto_chunk_days(
+        str(settings.get("start_date") or data.get("factor_start") or ""),
+        str(settings.get("end_date") or data.get("factor_end") or ""),
+        base_freq,
+        chunk_days,
+    )
+    if eff_chunk_days is not None and eff_chunk_days > 0:
         chunks = iter_factor_panel_chunks(
             settings,
             data,
-            chunk_days=int(chunk_days),
+            chunk_days=int(eff_chunk_days),
             warmup_bars=warmup_bars,
             future_bars=0,
             catalog=catalog,
@@ -1441,4 +1574,5 @@ __all__ = [
     "compute_factor_on_panel",
     "compute_factor_streaming",
     "compute_warmup_bars",
+    "resolve_auto_chunk_days",
 ]

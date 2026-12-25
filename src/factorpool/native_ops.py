@@ -72,6 +72,10 @@ class NativeOperatorContext:
         self._time_ns: int = 0
         self._max_window: int = 1
         self._scope_max_window: dict[str, int] = {}
+        self._step_degrees: dict[int, int] = {}
+        self._step_refs: list[Any] = []
+        self._ts_node_degrees: dict[tuple[str, int, str, int], tuple[int, int]] = {}
+        self._has_nonlinear_ts: bool = False
 
     @property
     def symbol_count(self) -> int:
@@ -92,10 +96,58 @@ class NativeOperatorContext:
     def begin_step(self, scope: str | int = "default", time_ns: int | None = None) -> None:
         self._scope = str(scope)
         self._call_idx = 0
+        self._step_degrees.clear()
+        self._step_refs.clear()
         if time_ns is not None:
             self._time_ns = int(time_ns)
         else:
             self._time_ns += 1
+
+    def register_step_fields(self, field_degrees: dict[int, int], field_refs: Sequence[Any] = ()) -> None:
+        self._step_degrees.update(field_degrees)
+        if field_refs:
+            self._step_refs.extend(field_refs)
+
+    def _get_degree(self, raw_arg: Any, is_scalar: bool) -> int | None:
+        if is_scalar:
+            return 0
+        if isinstance(raw_arg, np.ndarray):
+            return self._step_degrees.get(id(raw_arg), None)
+        return None
+
+    def _record_out_degree(self, out: Any, deg: int | None) -> None:
+        if deg is not None and isinstance(out, np.ndarray):
+            self._step_degrees[id(out)] = deg
+            self._step_refs.append(out)
+
+    @property
+    def can_inplace_rescale(self) -> bool:
+        return not self._has_nonlinear_ts
+
+    def rescale_columns(
+        self,
+        changed_cols: Sequence[int],
+        price_scales: np.ndarray,
+        vol_scales: np.ndarray,
+        reset_mask: Sequence[bool] | np.ndarray,
+    ) -> None:
+        if len(changed_cols) == 0 or not self._ts_node_degrees:
+            return
+        node_specs = [
+            (scope, call_idx, op, period, deg_x, deg_y)
+            for (scope, call_idx, op, period), (deg_x, deg_y) in self._ts_node_degrees.items()
+            if deg_x != 0 or deg_y != 0
+        ]
+        if not node_specs:
+            return
+        _native.op_context_rescale_columns(
+            self._capsule,
+            node_specs,
+            [int(c) for c in changed_cols],
+            np.ascontiguousarray(price_scales, dtype=np.float64),
+            np.ascontiguousarray(vol_scales, dtype=np.float64),
+            [bool(r) for r in reset_mask],
+        )
 
     def next_call_idx(self) -> int:
         idx = self._call_idx
@@ -117,6 +169,10 @@ class NativeOperatorContext:
         self._time_ns = 0
         self._max_window = 1
         self._scope_max_window.clear()
+        self._step_degrees.clear()
+        self._step_refs.clear()
+        self._ts_node_degrees.clear()
+        self._has_nonlinear_ts = False
 
     def stats(self) -> dict[str, int]:
         return dict(_native.op_context_stats(self._capsule))
@@ -163,6 +219,49 @@ class NativeOperatorContext:
             opts,
         )
         out = np.frombuffer(raw, dtype=np.float64).copy()
+        if self._step_degrees:
+            in_degs = [self._get_degree(inputs[i], prepped[i] is not inputs[i] and np.isscalar(prepped[i])) for i in range(len(inputs))]
+            key = (self._scope, call_idx, op_name, int(period))
+            deg_x = in_degs[0] if len(in_degs) >= 1 else 0
+            deg_y = in_degs[1] if len(in_degs) >= 2 else 0
+            out_deg: int | None = None
+            if op_name in ("ts_step",):
+                deg_x, deg_y, out_deg = 0, 0, 0
+            elif deg_x is None or (len(in_degs) >= 2 and deg_y is None):
+                self._has_nonlinear_ts = True
+            elif op_name in ("ts_product", "hump", "ts_regression"):
+                if deg_x == 0 and deg_y == 0:
+                    out_deg = 0
+                else:
+                    self._has_nonlinear_ts = True
+            elif op_name in (
+                "ts_mean", "ts_sum", "ts_std_dev", "ts_delay", "ts_delta",
+                "ts_min", "ts_max", "ts_decay_linear", "ts_av_diff",
+                "ts_backfill", "kth_element", "last_diff_value", "ts_ema",
+            ):
+                out_deg = deg_x
+            elif op_name in (
+                "ts_returns", "ts_zscore", "ts_rank", "ts_scale", "ts_quantile",
+                "ts_arg_max", "ts_arg_min", "ts_count_nans", "days_from_last_change",
+                "ts_corr",
+            ):
+                out_deg = 0
+            elif op_name == "ts_covariance":
+                s = deg_x + deg_y
+                out_deg = s if s in (-1, 0, 1) else None
+            else:
+                if deg_x == 0 and deg_y == 0:
+                    out_deg = 0
+                else:
+                    self._has_nonlinear_ts = True
+            if not self._has_nonlinear_ts:
+                prev_deg = self._ts_node_degrees.get(key)
+                cur_pair = (int(deg_x or 0), int(deg_y or 0))
+                if prev_deg is not None and prev_deg != cur_pair:
+                    self._has_nonlinear_ts = True
+                else:
+                    self._ts_node_degrees[key] = cur_pair
+            self._record_out_degree(out, out_deg)
         if all_scalar and len(inputs) > 0 and self._symbol_count == 1:
             return float(out[0])
         return out
@@ -195,6 +294,10 @@ class NativeOperatorContext:
             options or {},
         )
         out = np.frombuffer(raw, dtype=np.float64).copy()
+        if self._step_degrees:
+            in_degs = [self._get_degree(inputs[i], np.isscalar(prepped[i])) for i in range(len(inputs))]
+            if all(d == 0 for d in in_degs):
+                self._record_out_degree(out, 0)
         if all_scalar and self._symbol_count == 1:
             return float(out[0])
         return out
@@ -213,6 +316,28 @@ class NativeOperatorContext:
             tuple(prepped),
         )
         out = np.frombuffer(raw, dtype=np.float64).copy()
+        if self._step_degrees and not all_scalar:
+            in_degs = [self._get_degree(inputs[i], np.isscalar(prepped[i])) for i in range(len(inputs))]
+            out_deg: int | None = None
+            if all(d is not None for d in in_degs):
+                if op_name in ("abs", "reverse") and len(in_degs) == 1:
+                    out_deg = in_degs[0]
+                elif op_name == "inverse" and len(in_degs) == 1:
+                    out_deg = -in_degs[0]
+                elif op_name in ("add", "subtract", "min", "max"):
+                    if len(set(in_degs)) == 1:
+                        out_deg = in_degs[0]
+                elif op_name == "multiply":
+                    s = sum(in_degs)
+                    if s in (-1, 0, 1):
+                        out_deg = s
+                elif op_name == "divide" and len(in_degs) == 2:
+                    d = in_degs[0] - in_degs[1]
+                    if d in (-1, 0, 1):
+                        out_deg = d
+                elif all(d == 0 for d in in_degs):
+                    out_deg = 0
+            self._record_out_degree(out, out_deg)
         if all_scalar:
             return float(out[0])
         return out
@@ -260,6 +385,12 @@ class NativeTSNamespace:
 
     def decay_linear(self, x: Any, d: int, dense: bool = False, **_kwargs: Any) -> Any:
         return self._ctx.call_ts("ts_decay_linear", (x,), d, options={"dense": 1.0 if dense else 0.0})
+
+    def ema(self, x: Any, d: int, **_kwargs: Any) -> Any:
+        return self._ctx.call_ts("ts_ema", (x,), d)
+
+    def ewm(self, x: Any, d: int, **_kwargs: Any) -> Any:
+        return self._ctx.call_ts("ts_ema", (x,), d)
 
     def min(self, x: Any, d: int, **_kwargs: Any) -> Any:
         return self._ctx.call_ts("ts_min", (x,), d)
