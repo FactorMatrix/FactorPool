@@ -53,11 +53,29 @@ class FieldBinding:
 
 
 @dataclass
+class DailyAuxData:
+    """Daily auxiliary market data (prev_close + historical close) aligned to panel symbols.
+
+    Used strictly by the C++20 returns and dynamic forward adjustment kernels;
+    today's daily OHLCV is NEVER exposed into intraday factor fields.
+    """
+
+    dates: list[str]  # YYYY-MM-DD, len D
+    trading_day_ids: np.ndarray  # int64 (YYYYMMDD), shape (D,)
+    symbols: list[str]  # len N (matches FactorPanel.symbols)
+    close: np.ndarray  # float64, shape (D, N)
+    prev_close: np.ndarray  # float64, shape (D, N)
+    volume: np.ndarray | None = None  # float64, shape (D, N)
+    amount: np.ndarray | None = None  # float64, shape (D, N)
+    dataset_id: str = ""
+
+
+@dataclass
 class FactorPanel:
     """Vectorized (T, N) aligned multi-field panel ready for Indicator & Simulation execution."""
 
     timestamps: np.ndarray  # datetime64[ns], shape (T,)
-    dates: list[str]  # YYYY-MM-DD per timestamp, len T
+    dates: list[str]  # YYYY-MM-DD per timestamp (trading day), len T
     symbols: list[str]  # sorted unique symbols, len N
     fields: dict[str, np.ndarray]  # alias -> float64 array (T, N)
     valid_mask: np.ndarray  # bool array (T, N), True where primary bar exists
@@ -68,6 +86,8 @@ class FactorPanel:
     snapshot_id: str
     datasets_used: list[str]
     source_type: str = "catalog"
+    trading_day_ids: np.ndarray | None = None  # int64 (YYYYMMDD), shape (T,)
+    daily_aux: DailyAuxData | None = None
 
     @property
     def n_times(self) -> int:
@@ -125,6 +145,7 @@ def build_catalog_from_config(
             partitioning=data.get("partitioning", "hive"),
             date_encoding=data.get("date_encoding"),
             field_semantics=data.get("field_semantics"),
+            reference_dataset_id=data.get("reference_dataset_id") or data.get("daily_reference_dataset"),
         )
     else:
         cat = DataCatalog(
@@ -154,6 +175,7 @@ def build_catalog_from_config(
                     partitioning=ds_spec.get("partitioning", "hive"),
                     date_encoding=ds_spec.get("date_encoding"),
                     field_semantics=ds_spec.get("field_semantics"),
+                    reference_dataset_id=ds_spec.get("reference_dataset_id") or ds_spec.get("daily_reference_dataset"),
                 )
     return cat
 
@@ -409,6 +431,89 @@ def _merge_secondary_dataset(
     return merged.sort_values(["_ts", "_inst_str"], kind="mergesort").reset_index(drop=True)
 
 
+
+def _locate_daily_reference_dataset(
+    cat: DataCatalog,
+    primary_ds: str,
+    primary_meta: DatasetMetadata,
+    data: dict[str, Any],
+    frequency: str,
+) -> str | None:
+    """Auto-locate the corresponding daily reference dataset for intraday prev_close & adjustment."""
+    explicit = (
+        data.get("daily_reference_dataset")
+        or data.get("reference_dataset")
+        or getattr(primary_meta, "reference_dataset_id", None)
+    )
+    if explicit and cat.has_dataset(str(explicit)):
+        return str(explicit)
+
+    candidates: list[str] = []
+    suffix = f"/{frequency}"
+    if primary_ds.endswith(suffix):
+        candidates.append(primary_ds[: -len(suffix)] + "/1d")
+    if primary_meta.market and primary_meta.asset:
+        candidates.append(f"{primary_meta.market}/{primary_meta.asset}/base/1d")
+        if primary_meta.category:
+            candidates.append(f"{primary_meta.market}/{primary_meta.asset}/{primary_meta.category}/1d")
+    for cand in candidates:
+        if cand != primary_ds and cat.has_dataset(cand):
+            return cand
+    return None
+
+
+def _build_daily_aux_from_df(
+    daily_df: pd.DataFrame,
+    daily_meta: DatasetMetadata,
+    unique_syms: list[str],
+) -> DailyAuxData | None:
+    if daily_df.empty:
+        return None
+    d_inst_col = daily_meta.instrument_column or "instrument"
+    d_ts = _extract_timestamp_series(daily_df, daily_meta, "1d")
+    d_dates_series = d_ts.dt.strftime("%Y-%m-%d")
+    d_work = pd.DataFrame({
+        "_d_str": d_dates_series,
+        "_inst_str": daily_df[d_inst_col].astype(str),
+    })
+    for col in ("close", "prev_close", "volume", "amount"):
+        if col in daily_df.columns:
+            d_work[col] = pd.to_numeric(daily_df[col], errors="coerce")
+    if "close" not in d_work.columns and "prev_close" not in d_work.columns:
+        return None
+    d_work = d_work.sort_values(["_d_str", "_inst_str"], kind="mergesort").drop_duplicates(
+        subset=["_d_str", "_inst_str"], keep="last"
+    )
+    sym_to_idx = {s: i for i, s in enumerate(unique_syms)}
+    d_work["_s_idx"] = d_work["_inst_str"].map(sym_to_idx)
+    d_work = d_work.dropna(subset=["_s_idx"])
+    if d_work.empty:
+        return None
+    d_cat = pd.Categorical(d_work["_d_str"])
+    d_dates = [str(x) for x in d_cat.categories.tolist()]
+    d_codes = d_cat.codes
+    s_codes = d_work["_s_idx"].to_numpy(dtype=np.int64)
+    n_d, n_s = len(d_dates), len(unique_syms)
+    d_ids = np.array([int(d.replace("-", "")) for d in d_dates], dtype=np.int64)
+
+    def _fill(col_name: str) -> np.ndarray:
+        arr = np.full((n_d, n_s), np.nan, dtype=np.float64)
+        if col_name in d_work.columns:
+            arr[d_codes, s_codes] = d_work[col_name].to_numpy(dtype=np.float64)
+        return arr
+
+    return DailyAuxData(
+        dates=d_dates,
+        trading_day_ids=d_ids,
+        symbols=list(unique_syms),
+        close=_fill("close"),
+        prev_close=_fill("prev_close"),
+        volume=_fill("volume") if "volume" in d_work.columns else None,
+        amount=_fill("amount") if "amount" in d_work.columns else None,
+        dataset_id=daily_meta.dataset_id,
+    )
+
+
 def load_factor_panel(
     settings: dict[str, Any],
     data: dict[str, Any],
@@ -544,7 +649,43 @@ def load_factor_panel(
     sym_cat = pd.Categorical(aligned["_inst_str"])
     unique_ts = ts_cat.categories.to_numpy(dtype="datetime64[ns]")
     unique_syms = sym_cat.categories.astype(str).tolist()
-    dates_list = [str(pd.Timestamp(t).strftime("%Y-%m-%d")) for t in unique_ts]
+
+    # Formal trading-day mapping (supports explicit trading_day column & futures night sessions)
+    from ..backtest import build_trading_day_ids
+
+    raw_market = data.get("market") or settings.get("market") or settings.get("region")
+    if not raw_market and primary_meta.market and str(primary_meta.market).lower() != "custom":
+        raw_market = primary_meta.market
+    try:
+        market_profile = get_market_session_profile(raw_market)
+    except ValueError:
+        market_profile = get_market_session_profile(None)
+    daily_ref_ds = (
+        _locate_daily_reference_dataset(cat, primary_ds, primary_meta, data, frequency)
+        if frequency != "1d"
+        else None
+    )
+    night_sess = next((s for s in market_profile.sessions if s.crosses_midnight), None)
+    if frequency != "1d" and night_sess is not None:
+        cal_days: list[str] = []
+        for cal_ds in (daily_ref_ds, primary_ds):
+            if cal_ds:
+                try:
+                    cal_days = cat.trading_days(cal_ds)
+                    if cal_days:
+                        break
+                except Exception:
+                    pass
+        trading_day_ids, day_labels = build_trading_day_ids(
+            timestamps=unique_ts,
+            night_session_start_hour=night_sess.start.hour,
+            night_session_end_hour=night_sess.end.hour + 1,
+            trading_calendar=cal_days or None,
+        )
+        dates_list = list(day_labels)
+    else:
+        dates_list = [str(pd.Timestamp(t).strftime("%Y-%m-%d")) for t in unique_ts]
+        trading_day_ids = np.array([int(d.replace("-", "")) for d in dates_list], dtype=np.int64)
 
     signal_mask = np.array([(first <= d <= last) for d in dates_list], dtype=bool)
     if not bool(signal_mask.any()):
@@ -566,6 +707,44 @@ def load_factor_panel(
         arr[t_codes, s_codes] = vals
         field_arrays[alias] = arr
 
+    # Auto-associate daily auxiliary market data (prev_close known pre-open + historical daily close for adj)
+    daily_aux: DailyAuxData | None = None
+    if frequency != "1d" and daily_ref_ds is not None:
+        daily_meta = cat.get_dataset(daily_ref_ds)
+        daily_avail = {f.name for f in daily_meta.fields}
+        aux_cols = [c for c in ("close", "prev_close", "volume", "amount") if c in daily_avail]
+        if aux_cols:
+            # Expand start window slightly so close[t-1] is available for the first warmup day
+            aux_start = (date.fromisoformat(expanded_start) - timedelta(days=15)).isoformat()
+            aux_df, daily_meta = reader.read(
+                daily_ref_ds,
+                fields=aux_cols,
+                instruments=instruments,
+                start_date=aux_start,
+                end_date=expanded_end,
+            )
+            daily_aux = _build_daily_aux_from_df(aux_df, daily_meta, unique_syms)
+            if daily_aux is not None and "prev_close" not in field_arrays:
+                # Broadcast daily prev_close onto intraday bars by exact trading_day_id (pre-open known!)
+                day_lookup = {int(did): idx for idx, did in enumerate(daily_aux.trading_day_ids.tolist())}
+                pc_mat = np.full((n_t, n_s), np.nan, dtype=np.float64)
+                for t_idx, did in enumerate(trading_day_ids.tolist()):
+                    d_pos = day_lookup.get(did)
+                    if d_pos is not None:
+                        pc_mat[t_idx] = daily_aux.prev_close[d_pos]
+                field_arrays["prev_close"] = pc_mat
+    elif frequency == "1d" and "close" in field_arrays and "prev_close" in field_arrays:
+        daily_aux = DailyAuxData(
+            dates=list(dates_list),
+            trading_day_ids=trading_day_ids.copy(),
+            symbols=list(unique_syms),
+            close=field_arrays["close"],
+            prev_close=field_arrays["prev_close"],
+            volume=field_arrays.get("volume"),
+            amount=field_arrays.get("amount"),
+            dataset_id=primary_ds,
+        )
+
     digest = hashlib.sha256(
         f"{'|'.join(datasets_used)}|{frequency}|{dates_list[0]}|{dates_list[-1]}|{n_s}|{n_t}".encode()
     ).hexdigest()[:16]
@@ -583,6 +762,8 @@ def load_factor_panel(
         snapshot_id=f"{source_tag}-{primary_ds.replace('/', '-')}-{digest}",
         datasets_used=datasets_used,
         source_type=source_tag,
+        trading_day_ids=trading_day_ids,
+        daily_aux=daily_aux,
     )
 
 

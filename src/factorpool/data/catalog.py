@@ -86,6 +86,7 @@ class DataCatalog:
         field_descriptions: dict[str, str] | None = None,
         field_units: dict[str, str] | None = None,
         field_groups: dict[str, str] | None = None,
+        reference_dataset_id: str | None = None,
     ) -> DatasetMetadata:
         """Register a local Parquet dataset (single file, file list, directory, or Hive partitions)."""
         config = ParquetDatasetConfig(
@@ -110,6 +111,7 @@ class DataCatalog:
             field_descriptions=dict(field_descriptions or {}),
             field_units=dict(field_units or {}),
             field_groups=dict(field_groups or {}),
+            reference_dataset_id=reference_dataset_id,
         )
         return self._parquet_adapter.register_dataset(config)
 

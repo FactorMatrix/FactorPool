@@ -312,6 +312,7 @@ class ParquetDataAdapter:
             missing_periods=missing,
             source_type=self.source_type,
             available=avail > 0,
+            reference_dataset_id=config.reference_dataset_id,
             source_uri=source_uri,
             date_encoding=config.date_encoding,
         )
