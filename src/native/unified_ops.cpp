@@ -136,6 +136,7 @@ enum class FastRollOp {
     Min,
     Max,
     DecayLinear,
+    Ema,
 };
 
 bool parse_fast_roll_op(const std::string& op, FastRollOp& out) {
@@ -150,6 +151,7 @@ bool parse_fast_roll_op(const std::string& op, FastRollOp& out) {
     if (op == "ts_min" || op == "min") { out = FastRollOp::Min; return true; }
     if (op == "ts_max" || op == "max") { out = FastRollOp::Max; return true; }
     if (op == "ts_decay_linear" || op == "decay_linear") { out = FastRollOp::DecayLinear; return true; }
+    if (op == "ts_ema" || op == "ema" || op == "ts_ewm" || op == "ewm") { out = FastRollOp::Ema; return true; }
     return false;
 }
 
@@ -171,6 +173,7 @@ public:
         std::fill(w_sum_.begin(), w_sum_.end(), 0.0);
         std::fill(w_den_.begin(), w_den_.end(), 0.0);
         std::fill(finite_cnt_.begin(), finite_cnt_.end(), 0U);
+        std::fill(ema_state_.begin(), ema_state_.end(), kNaN);
         head_ = 0;
         filled_ = 0;
     }
@@ -188,6 +191,7 @@ public:
         std::vector<long double> new_w_sum(new_n, 0.0L);
         std::vector<long double> new_w_den(new_n, 0.0L);
         std::vector<std::size_t> new_cnt(new_n, 0U);
+        std::vector<double> new_ema(new_n, kNaN);
 
         for (std::size_t j = 0; j < new_n; ++j) {
             auto it = old_map.find(new_syms[j]);
@@ -201,6 +205,7 @@ public:
             new_w_sum[j] = w_sum_[oi];
             new_w_den[j] = w_den_[oi];
             new_cnt[j] = finite_cnt_[oi];
+            new_ema[j] = ema_state_[oi];
         }
         ring_ = std::move(new_ring);
         sum_ = std::move(new_sum);
@@ -208,12 +213,92 @@ public:
         w_sum_ = std::move(new_w_sum);
         w_den_ = std::move(new_w_den);
         finite_cnt_ = std::move(new_cnt);
+        ema_state_ = std::move(new_ema);
         n_symbols_ = new_n;
+    }
+
+    void rescale_columns(const std::vector<std::size_t>& cols,
+                         const std::vector<double>& scales,
+                         const std::vector<std::uint8_t>& reset_mask) {
+        const std::size_t m = cols.size();
+        const std::size_t active_rows = std::min(filled_, cap_);
+        const bool track_moments = (op_ == FastRollOp::Mean || op_ == FastRollOp::Sum ||
+                                    op_ == FastRollOp::StdDev || op_ == FastRollOp::ZScore ||
+                                    op_ == FastRollOp::AvDiff);
+        const bool need_sq = (op_ == FastRollOp::StdDev || op_ == FastRollOp::ZScore);
+        for (std::size_t k = 0; k < m; ++k) {
+            const std::size_t col = cols[k];
+            if (col >= n_symbols_) continue;
+            const bool do_reset = k < reset_mask.size() && reset_mask[k] != 0;
+            const double s = k < scales.size() ? scales[k] : 1.0;
+            if (op_ == FastRollOp::Ema) {
+                if (do_reset) {
+                    ema_state_[col] = kNaN;
+                } else if (s != 1.0 && std::isfinite(ema_state_[col])) {
+                    const double nv = ema_state_[col] * s;
+                    ema_state_[col] = std::isfinite(nv) ? nv : kNaN;
+                }
+                continue;
+            }
+            if (do_reset) {
+                for (std::size_t r = 0; r < cap_; ++r) {
+                    ring_[r * n_symbols_ + col] = kNaN;
+                }
+                if (track_moments) {
+                    sum_[col] = 0.0L;
+                    sum_sq_[col] = 0.0L;
+                    finite_cnt_[col] = 0U;
+                }
+                continue;
+            }
+            if (s == 1.0) continue;
+            long double new_sum = 0.0L;
+            long double new_sq = 0.0L;
+            std::size_t new_cnt = 0U;
+            for (std::size_t r = 0; r < cap_; ++r) {
+                double& cell = ring_[r * n_symbols_ + col];
+                if (std::isfinite(cell)) {
+                    const double nv = cell * s;
+                    cell = std::isfinite(nv) ? nv : kNaN;
+                    if (track_moments && std::isfinite(cell)) {
+                        new_sum += static_cast<long double>(cell);
+                        if (need_sq) new_sq += static_cast<long double>(cell) * static_cast<long double>(cell);
+                        ++new_cnt;
+                    }
+                }
+            }
+            if (track_moments) {
+                sum_[col] = new_sum;
+                sum_sq_[col] = new_sq;
+                finite_cnt_[col] = new_cnt;
+            }
+            (void)active_rows;
+        }
     }
 
     void update(const DoubleView& x, std::vector<double>& out) {
         out.assign(n_symbols_, kNaN);
         if (n_symbols_ == 0) return;
+
+        if (op_ == FastRollOp::Ema) {
+            const double alpha = 2.0 / static_cast<double>(window_ + 1U);
+            const double one_m_a = 1.0 - alpha;
+            for (std::size_t i = 0; i < n_symbols_; ++i) {
+                const double v = x.at(i);
+                if (!std::isfinite(v)) {
+                    out[i] = ema_state_[i];
+                    continue;
+                }
+                if (!std::isfinite(ema_state_[i])) {
+                    ema_state_[i] = v;
+                } else {
+                    ema_state_[i] = alpha * v + one_m_a * ema_state_[i];
+                }
+                out[i] = ema_state_[i];
+            }
+            if (filled_ < cap_) ++filled_;
+            return;
+        }
 
         const bool evicting = (filled_ == cap_);
         const std::size_t write_slot = head_;
@@ -369,6 +454,7 @@ private:
         w_sum_.assign(n, 0.0L);
         w_den_.assign(n, 0.0L);
         finite_cnt_.assign(n, 0U);
+        ema_state_.assign(n, kNaN);
         head_ = 0;
         filled_ = 0;
     }
@@ -389,6 +475,7 @@ private:
     std::vector<long double> w_sum_;
     std::vector<long double> w_den_;
     std::vector<std::size_t> finite_cnt_;
+    std::vector<double> ema_state_;
     std::size_t head_ = 0;
     std::size_t filled_ = 0;
 };
@@ -586,6 +673,73 @@ PyObject* op_context_set_symbols(PyObject*, PyObject* args) {
         PyObject *cap = nullptr, *syms_obj = nullptr;
         if (!PyArg_ParseTuple(args, "OO:op_context_set_symbols", &cap, &syms_obj)) return nullptr;
         get_ctx(cap).set_symbols(py_to_str_vec(syms_obj));
+        Py_RETURN_NONE;
+    } catch (const std::exception& err) {
+        if (!PyErr_Occurred()) PyErr_SetString(PyExc_ValueError, err.what());
+        return nullptr;
+    }
+}
+
+PyObject* op_context_rescale_columns(PyObject*, PyObject* args) {
+    try {
+        PyObject *cap = nullptr, *node_specs = nullptr, *cols_obj = nullptr;
+        PyObject *p_scales_obj = nullptr, *v_scales_obj = nullptr, *reset_obj = nullptr;
+        if (!PyArg_ParseTuple(args, "OOOOOO:op_context_rescale_columns",
+                              &cap, &node_specs, &cols_obj, &p_scales_obj, &v_scales_obj, &reset_obj)) {
+            return nullptr;
+        }
+        auto& ctx = get_ctx(cap);
+        OwnedPy cols_seq(PySequence_Fast(cols_obj, "changed_cols must be a sequence"));
+        if (!cols_seq.obj) return nullptr;
+        const std::size_t m = static_cast<std::size_t>(PySequence_Fast_GET_SIZE(cols_seq.obj));
+        if (m == 0) Py_RETURN_NONE;
+
+        std::vector<std::size_t> cols(m);
+        for (std::size_t i = 0; i < m; ++i) {
+            const long long c = PyLong_AsLongLong(PySequence_Fast_GET_ITEM(cols_seq.obj, static_cast<Py_ssize_t>(i)));
+            if (PyErr_Occurred() || c < 0) throw std::invalid_argument("changed_cols must contain non-negative integers");
+            cols[i] = static_cast<std::size_t>(c);
+        }
+
+        DoubleView p_view(p_scales_obj);
+        DoubleView v_view(v_scales_obj);
+        OwnedPy reset_seq(PySequence_Fast(reset_obj, "reset_mask must be a sequence"));
+        if (!reset_seq.obj) return nullptr;
+        if (static_cast<std::size_t>(PySequence_Fast_GET_SIZE(reset_seq.obj)) != m) {
+            throw std::invalid_argument("reset_mask length must match changed_cols");
+        }
+        std::vector<double> p_scales(m, 1.0), v_scales(m, 1.0), ones(m, 1.0);
+        std::vector<std::uint8_t> reset_mask(m, 0U);
+        for (std::size_t i = 0; i < m; ++i) {
+            p_scales[i] = p_view.at(i);
+            v_scales[i] = v_view.at(i);
+            reset_mask[i] = PyObject_IsTrue(PySequence_Fast_GET_ITEM(reset_seq.obj, static_cast<Py_ssize_t>(i))) ? 1U : 0U;
+        }
+
+        OwnedPy specs_seq(PySequence_Fast(node_specs, "node_specs must be a sequence"));
+        if (!specs_seq.obj) return nullptr;
+        const Py_ssize_t n_specs = PySequence_Fast_GET_SIZE(specs_seq.obj);
+        for (Py_ssize_t s = 0; s < n_specs; ++s) {
+            PyObject* item = PySequence_Fast_GET_ITEM(specs_seq.obj, s);
+            const char* scope_c = nullptr;
+            unsigned long long call_idx = 0;
+            const char* op_c = nullptr;
+            unsigned long long period = 1;
+            int deg_x = 0;
+            int deg_y = 0;
+            if (!PyArg_ParseTuple(item, "sKsKii", &scope_c, &call_idx, &op_c, &period, &deg_x, &deg_y)) {
+                return nullptr;
+            }
+            if (deg_x == 0 && deg_y == 0) continue;
+            OpKey key{std::string(scope_c), static_cast<std::size_t>(call_idx), std::string(op_c), static_cast<std::size_t>(period)};
+            const auto& sx = (deg_x > 0) ? p_scales : ((deg_x < 0) ? v_scales : ones);
+            const auto& sy = (deg_y > 0) ? p_scales : ((deg_y < 0) ? v_scales : ones);
+            if (auto it = ctx.fast_ts.find(key); it != ctx.fast_ts.end()) {
+                it->second->rescale_columns(cols, sx, reset_mask);
+            } else if (auto it2 = ctx.brain_ts.find(key); it2 != ctx.brain_ts.end()) {
+                it2->second->rescale_columns(cols, sx, sy, reset_mask, deg_x != 0, deg_y != 0);
+            }
+        }
         Py_RETURN_NONE;
     } catch (const std::exception& err) {
         if (!PyErr_Occurred()) PyErr_SetString(PyExc_ValueError, err.what());

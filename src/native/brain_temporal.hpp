@@ -25,6 +25,12 @@ class BrainTemporal {
 public:
     explicit BrainTemporal(BrainTemporalSpec spec);
     void set_axis(const std::vector<std::string>& symbols);
+    void rescale_columns(const std::vector<std::size_t>& cols,
+        const std::vector<double>& scale_x,
+        const std::vector<double>& scale_y,
+        const std::vector<std::uint8_t>& reset_mask,
+        bool affect_x,
+        bool affect_y);
     CalendarResult update(std::int64_t time,
         const std::vector<std::vector<double>>& arguments,
         const std::vector<std::vector<std::uint8_t>>& source_ready,

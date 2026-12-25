@@ -97,6 +97,56 @@ void BrainTemporal::set_axis(const std::vector<std::string>& symbols) {
     state_ = std::move(next); symbols_ = symbols;
 }
 
+void BrainTemporal::rescale_columns(const std::vector<std::size_t>& cols,
+    const std::vector<double>& scale_x,
+    const std::vector<double>& scale_y,
+    const std::vector<std::uint8_t>& reset_mask,
+    bool affect_x,
+    bool affect_y) {
+    const std::size_t width = state_.size();
+    const std::size_t m = cols.size();
+    for (std::size_t k = 0; k < m; ++k) {
+        const std::size_t col = cols[k];
+        if (col >= width) continue;
+        auto& st = state_[col];
+        const bool do_reset = k < reset_mask.size() && reset_mask[k] != 0;
+        const double sx = k < scale_x.size() ? scale_x[k] : 1.0;
+        const double sy = k < scale_y.size() ? scale_y[k] : 1.0;
+        if (do_reset) {
+            for (auto& slot : st.slots) {
+                if (affect_x) slot.x = missing;
+                if (affect_y) slot.y = missing;
+            }
+            if (affect_x) {
+                st.previous.reset();
+                st.unchanged = 0;
+            }
+            continue;
+        }
+        if (affect_x && sx != 1.0) {
+            for (auto& slot : st.slots) {
+                if (std::isfinite(slot.x)) {
+                    const double nv = slot.x * sx;
+                    slot.x = std::isfinite(nv) ? nv : missing;
+                }
+            }
+            if (st.previous && std::isfinite(*st.previous)) {
+                const double nv = (*st.previous) * sx;
+                if (std::isfinite(nv)) st.previous = nv;
+                else st.previous.reset();
+            }
+        }
+        if (affect_y && sy != 1.0) {
+            for (auto& slot : st.slots) {
+                if (std::isfinite(slot.y)) {
+                    const double nv = slot.y * sy;
+                    slot.y = std::isfinite(nv) ? nv : missing;
+                }
+            }
+        }
+    }
+}
+
 CalendarResult BrainTemporal::update(std::int64_t time,
     const std::vector<std::vector<double>>& arguments,
     const std::vector<std::vector<std::uint8_t>>& source_ready,

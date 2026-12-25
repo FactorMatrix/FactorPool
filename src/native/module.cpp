@@ -55,6 +55,8 @@ static PyMethodDef methods[] = {
      "Configure or dynamically remap the active symbol axis on an operator context without losing history."},
     {"op_context_reset", op_context_reset, METH_VARARGS,
      "Reset all stateful operator history and counters on an operator context."},
+    {"op_context_rescale_columns", op_context_rescale_columns, METH_VARARGS,
+     "Rescale or reset specific symbol columns in-place across C++ temporal operator state on ex-dividend transitions."},
     {"op_context_call_ts", op_context_call_ts, METH_VARARGS,
      "Execute a temporal (ts) operator in C++20 with per-(scope, call_idx) isolated ring-buffer state."},
     {"op_context_call_cs", op_context_call_cs, METH_VARARGS,
