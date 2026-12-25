@@ -21,7 +21,7 @@ Python3_add_library(_factorpool_native MODULE
   calendar_window.cpp
   sim_engine.cpp
 )
-target_link_libraries(_factorpool_native PRIVATE Threads::Threads)
+target_link_libraries(_factorpool_native PRIVATE Threads::Threads factorpool_market_core)
 target_compile_options(_factorpool_native PRIVATE -O3 -Wall -Wextra -Wpedantic)
 
 # Standalone C++ unit tests for BrainTemporal (no external SDK required).

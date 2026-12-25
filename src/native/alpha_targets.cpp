@@ -2,6 +2,7 @@
 #include "parallel.hpp"
 #include "python_values.hpp"
 #include <algorithm>
+#include <cmath>
 #include <cstddef>
 #include <cstring>
 #include <string_view>
@@ -158,6 +159,90 @@ PyObject* constraints_object(const std::vector<Constraint>& values) {
   return Py_NewRef(result.p);
 }
 } // namespace
+
+namespace fp {
+
+WeightBuildResult build_alpha_weights_row(
+    const double* raw,
+    const std::uint8_t* valid_mask,
+    std::size_t n_symbols,
+    bool pasteurize,
+    bool market_neutral,
+    double cap,
+    std::vector<double>& out_weights,
+    std::vector<std::size_t>& selected,
+    std::vector<long double>& vals) {
+  out_weights.assign(n_symbols, 0.0);
+  selected.clear();
+  vals.clear();
+  for (std::size_t n = 0; n < n_symbols; ++n) {
+    if ((!pasteurize || valid_mask[n] != 0) && std::isfinite(raw[n])) {
+      selected.push_back(n);
+      vals.push_back(static_cast<long double>(raw[n]));
+    }
+  }
+  WeightBuildResult res;
+  if (vals.empty()) {
+    res.usable = false;
+    res.gross = missing;
+    res.net = missing;
+    res.unallocated_gross = missing;
+    return res;
+  }
+
+  const bool constant = market_neutral &&
+      std::all_of(vals.begin(), vals.end(), [&](long double v) { return v == vals.front(); });
+  if (constant) {
+    res.usable = true;
+    res.gross = 0.0;
+    res.net = 0.0;
+    res.unallocated_gross = 1.0;
+    return res;
+  }
+
+  if (market_neutral) {
+    const long double mean =
+        sum<long double>(vals.size(), [&](std::size_t i) { return vals[i]; }) /
+        static_cast<long double>(vals.size());
+    for (auto& v : vals) v -= mean;
+  }
+
+  const long double norm =
+      sum<long double>(vals.size(), [&](std::size_t i) { return std::abs(vals[i]); });
+  if (!std::isfinite(norm)) {
+    res.usable = false;
+    res.gross = missing;
+    res.net = missing;
+    res.unallocated_gross = missing;
+    return res;
+  }
+  if (norm == 0.0L) {
+    res.usable = true;
+    res.gross = 0.0;
+    res.net = 0.0;
+    res.unallocated_gross = 1.0;
+    return res;
+  }
+
+  long double gross = 0.0L;
+  long double net = 0.0L;
+  for (std::size_t i = 0; i < vals.size(); ++i) {
+    double w = static_cast<double>(vals[i] / norm);
+    if (cap > 0.0) w = std::clamp(w, -cap, cap);
+    out_weights[selected[i]] = w;
+    gross += std::abs(static_cast<long double>(w));
+    net += static_cast<long double>(w);
+    if (w > 0.0) ++res.long_count;
+    else if (w < 0.0) ++res.short_count;
+  }
+  res.usable = true;
+  res.gross = static_cast<double>(gross);
+  res.net = static_cast<double>(net);
+  res.unallocated_gross = std::max(0.0, 1.0 - res.gross);
+  return res;
+}
+
+} // namespace fp
 
 PyObject* alpha_targets(PyObject*, PyObject* args) {
   try {

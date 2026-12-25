@@ -1,16 +1,16 @@
 #!/usr/bin/env python3
-"""Build the unified C++20 _factorpool_native Python extension in-place.
+"""Build the unified C++20 _factorpool_native and _factorpool_market extensions in-place.
 
 Compiles module.cpp + analysis/statistics/portfolios/decay/research_input/
 alpha_targets/series_transforms + unified_ops/brain_temporal/brain_cross/
-calendar_window into src/factorpool/_factorpool_native<EXT_SUFFIX>.
+calendar_window + sim_engine + market/market.cpp into
+src/factorpool/_factorpool_native<EXT_SUFFIX> and _factorpool_market<EXT_SUFFIX>.
 """
 from __future__ import annotations
 
 import os
 import shutil
 import subprocess
-import sys
 import sysconfig
 from pathlib import Path
 
@@ -31,6 +31,13 @@ SOURCES = [
     "brain_temporal.cpp",
     "brain_cross.cpp",
     "calendar_window.cpp",
+    "sim_engine.cpp",
+    "market/market.cpp",
+]
+
+MARKET_SOURCES = [
+    "market/market.cpp",
+    "binding/market.cpp",
 ]
 
 
@@ -42,6 +49,7 @@ def build(verbose: bool = True) -> Path:
     include_dir = sysconfig.get_path("include")
     ext_suffix = sysconfig.get_config_var("EXT_SUFFIX") or ".so"
     out_path = OUT_DIR / f"_factorpool_native{ext_suffix}"
+    market_path = OUT_DIR / f"_factorpool_market{ext_suffix}"
 
     cmd = [
         cxx,
@@ -63,6 +71,26 @@ def build(verbose: bool = True) -> Path:
     subprocess.run(cmd, check=True)
     if verbose:
         print(f"Built: {out_path}")
+
+    market_cmd = [
+        cxx,
+        "-O3",
+        "-std=c++20",
+        "-shared",
+        "-fPIC",
+        "-Wall",
+        "-Wextra",
+        f"-I{include_dir}",
+        f"-I{NATIVE_DIR / 'market'}",
+        *[str(NATIVE_DIR / src) for src in MARKET_SOURCES],
+        "-o",
+        str(market_path),
+    ]
+    if verbose:
+        print("Building _factorpool_market:", " ".join(market_cmd))
+    subprocess.run(market_cmd, check=True)
+    if verbose:
+        print(f"Built: {market_path}")
     return out_path
 
 
