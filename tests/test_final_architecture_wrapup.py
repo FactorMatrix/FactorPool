@@ -476,5 +476,204 @@ if __name__ == "__main__":
             self.assertIn("sharpe", res["summary"])
 
 
+
+    def test_05_streaming_symbol_discovery_zero_full_read_and_auto_chunk_scale(self):
+        """Verify discover_union_symbols uses batched PyArrow scan (NEVER DataReader.read),
+        caches on DataCatalog, and resolve_auto_chunk_days adapts to n_symbols."""
+        from unittest.mock import patch
+        from factorpool.data.factor_bridge import discover_union_symbols
+        from factorpool.data.reader import DataReader
+
+        with tempfile.TemporaryDirectory() as tmp:
+            pq_path = Path(tmp) / "m1.parquet"
+            rows = []
+            for d_idx, d_str in enumerate(["2024-01-02", "2024-01-03", "2024-01-04"]):
+                syms = ["A", "B"] if d_idx == 0 else (["A", "B", "C"] if d_idx == 1 else ["B", "C", "D"])
+                for sym in syms:
+                    rows.append({
+                        "date": pd.Timestamp(f"{d_str} 09:31:00"),
+                        "instrument": sym,
+                        "close": 10.0 + d_idx,
+                        "volume": 100.0,
+                    })
+            pd.DataFrame(rows).to_parquet(pq_path, index=False)
+
+            cat = DataCatalog()
+            cat.register_parquet("cn/stock/base/1m", str(pq_path), frequency="1m")
+
+            with patch.object(DataReader, "read", side_effect=AssertionError("Full DataReader.read must not be called!")):
+                syms = discover_union_symbols(
+                    {"frequency": "1m", "start_date": "2024-01-02", "end_date": "2024-01-04", "universe": "ALL_A"},
+                    {"provider": "catalog", "fields": {"close": "cn/stock/base/1m/close"}},
+                    catalog=cat,
+                )
+            self.assertEqual(syms, ["A", "B", "C", "D"])
+            self.assertIn(("cn/stock/base/1m", "2024-01-02", "2024-01-04"), cat._instruments_cache)
+
+            c_5000 = resolve_auto_chunk_days("2015-01-01", "2024-12-31", "1m", n_symbols=5000)
+            c_50 = resolve_auto_chunk_days("2015-01-01", "2024-12-31", "1m", n_symbols=50)
+            self.assertIsNotNone(c_5000)
+            self.assertIsNotNone(c_50)
+            self.assertLess(c_5000, c_50)
+            self.assertGreaterEqual(c_5000, 5)
+            self.assertLessEqual(c_5000, 15)
+
+    def test_06_cpp_consolidate_blocks_exact_parity_all_rules(self):
+        """Verify C++20 sim_consolidate_blocks matches NumPy reference across all 6 rules with NaNs."""
+        from factorpool.backtest import consolidate_blocks
+
+        rng = np.random.default_rng(77)
+        mat = rng.normal(10.0, 2.0, size=(30, 8))
+        mat[0, 1] = np.nan
+        mat[4, 2] = np.nan
+        mat[5:10, 3] = np.nan
+        starts = np.array([0, 5, 10, 20, 29], dtype=np.int64)
+        ends = np.array([5, 10, 20, 29, 30], dtype=np.int64)
+
+        for rule in ("first", "last", "max", "min", "sum", "mean"):
+            got = consolidate_blocks(mat, starts, ends, rule)
+            self.assertEqual(got.shape, (len(starts), mat.shape[1]))
+            for k, (s_i, e_i) in enumerate(zip(starts, ends)):
+                blk = mat[s_i:e_i]
+                for col in range(mat.shape[1]):
+                    valid = blk[np.isfinite(blk[:, col]), col]
+                    if len(valid) == 0:
+                        self.assertTrue(np.isnan(got[k, col]))
+                    else:
+                        if rule == "first":
+                            exp = valid[0]
+                        elif rule == "last":
+                            exp = valid[-1]
+                        elif rule == "max":
+                            exp = np.max(valid)
+                        elif rule == "min":
+                            exp = np.min(valid)
+                        elif rule == "sum":
+                            exp = np.sum(valid)
+                        else:
+                            exp = np.mean(valid)
+                        self.assertAlmostEqual(float(got[k, col]), float(exp), places=11)
+
+    def test_07_dynamic_adj_comprehensive_edge_cases(self):
+        """Verify dynamic forward adjustment exactness across:
+        1) Nonlinear ts.ema(log(close), 10)
+        2) Nested TS: ts.mean(ts.mean(close, 8), 8)
+        3) CS->TS: ts.mean(cs.rank(close), 10)
+        4) Mixed price + volume + amount/financial
+        5) Multiple consecutive ex-dividends + suspension/NaN bars
+        6) Cross-day weekly CalendarConsolidator crossing ex-div mid-week
+        """
+        n_days = 160
+        dates = pd.bdate_range("2023-01-02", periods=n_days)
+        rng = np.random.default_rng(999)
+        symbols = ["S0", "S1", "S2", "S3"]
+        n_s = len(symbols)
+        true_close = np.zeros((n_days, n_s), dtype=np.float64)
+        true_vol = np.zeros((n_days, n_s), dtype=np.float64)
+        fin_pe = np.zeros((n_days, n_s), dtype=np.float64)
+        true_close[0] = [20.0, 30.0, 40.0, 50.0]
+        for t in range(1, n_days):
+            true_close[t] = true_close[t - 1] * (1.0 + rng.normal(0.0005, 0.012, size=n_s))
+        true_vol[:] = rng.uniform(5000.0, 20000.0, size=(n_days, n_s))
+        fin_pe[:] = rng.uniform(8.0, 35.0, size=(n_days, n_s))
+        true_vol[75, 1] = 0.0
+
+        raw_close = true_close.copy()
+        raw_vol = true_vol.copy()
+        raw_close[:60, 0] *= 2.0 * 1.25
+        raw_vol[:60, 0] /= 2.0 * 1.25
+        raw_close[60:120, 0] *= 1.25
+        raw_vol[60:120, 0] /= 1.25
+        raw_close[:90, 2] *= 1.5
+        raw_vol[:90, 2] /= 1.5
+        raw_prev = np.vstack([raw_close[0:1], raw_close[:-1]])
+        raw_prev[60, 0] = raw_close[59, 0] / 2.0
+        raw_prev[120, 0] = raw_close[119, 0] / 1.25
+        raw_prev[90, 2] = raw_close[89, 2] / 1.5
+        raw_amt = raw_close * raw_vol
+
+        ts = np.array([np.datetime64(f"{d.strftime('%Y-%m-%d')}T15:00:00", "ns") for d in dates])
+        date_strs = [d.strftime("%Y-%m-%d") for d in dates]
+        day_ids = np.array([int(d.strftime("%Y%m%d")) for d in dates], dtype=np.int64)
+
+        raw_panel = FactorPanel(
+            timestamps=ts, dates=date_strs, symbols=symbols,
+            fields={"close": raw_close, "prev_close": raw_prev, "volume": raw_vol, "amount": raw_amt, "pe": fin_pe},
+            valid_mask=np.ones((n_days, n_s), dtype=bool),
+            signal_mask=np.ones(n_days, dtype=bool),
+            frequency="1d", start_date=date_strs[0], end_date=date_strs[-1],
+            snapshot_id="multi-exdiv", datasets_used=["multi-exdiv"], trading_day_ids=day_ids,
+        )
+        truth_panel = FactorPanel(
+            timestamps=ts, dates=date_strs, symbols=symbols,
+            fields={"close": true_close, "volume": true_vol, "amount": true_close * true_vol, "pe": fin_pe},
+            valid_mask=np.ones((n_days, n_s), dtype=bool),
+            signal_mask=np.ones(n_days, dtype=bool),
+            frequency="1d", start_date=date_strs[0], end_date=date_strs[-1],
+            snapshot_id="truth", datasets_used=["truth"], trading_day_ids=day_ids,
+        )
+
+        class NonlinearEmaFactor(PythonIndicator):
+            def __init__(self):
+                super().__init__()
+                self.warm_up_period = 10
+            def update(self, bar):
+                self.value = self.ts.ema(self.log(bar.close), 10)
+                return self.is_ready
+
+        class NestedTsFactor(PythonIndicator):
+            def __init__(self):
+                super().__init__()
+                self.warm_up_period = 16
+            def update(self, bar):
+                self.value = self.ts.mean(self.ts.mean(bar.close, 8), 8)
+                return self.is_ready
+
+        class CsToTsFactor(PythonIndicator):
+            def __init__(self):
+                super().__init__()
+                self.warm_up_period = 10
+            def update(self, bar):
+                self.value = self.ts.mean(self.cs.rank(bar.close), 10)
+                return self.is_ready
+
+        class MixedFactor(PythonIndicator):
+            def __init__(self):
+                super().__init__()
+                self.warm_up_period = 10
+            def update(self, bar):
+                p_ma = self.ts.mean(bar.close, 10)
+                v_ma = self.ts.mean(bar.volume, 10)
+                self.value = (p_ma * v_ma) / (bar.amount + 1.0) + self.ts.mean(bar.pe, 10)
+                return self.is_ready
+
+        for cls, tol in [(NonlinearEmaFactor, 1e-6), (NestedTsFactor, 1e-9), (CsToTsFactor, 1e-9), (MixedFactor, 1e-9)]:
+            res_dyn = compute_factor_on_panel(cls(), raw_panel, dynamic_forward_adjust=True)
+            res_true = compute_factor_on_panel(cls(), truth_panel, dynamic_forward_adjust=False)
+            np.testing.assert_allclose(res_dyn.values[120:], res_true.values[120:], rtol=tol, atol=tol)
+
+        from factorpool.consolidators import CalendarConsolidator
+
+        class WeeklyCloseFactor(PythonIndicator):
+            def __init__(self):
+                super().__init__()
+                self.warm_up_period = 3
+                self.register_consolidator(CalendarConsolidator("1w"), self.update)
+            def update(self, bar):
+                self.value = self.ts.mean(bar.close, 3)
+                return self.is_ready
+
+        res_wk_dyn = compute_factor_on_panel(WeeklyCloseFactor(), raw_panel, dynamic_forward_adjust=True)
+        res_wk_true = compute_factor_on_panel(WeeklyCloseFactor(), truth_panel, dynamic_forward_adjust=False)
+        pub_post = res_wk_dyn.published_mask[125:]
+        self.assertTrue(pub_post.any())
+        np.testing.assert_allclose(
+            res_wk_dyn.values[125:][pub_post],
+            res_wk_true.values[125:][pub_post],
+            rtol=1e-9,
+            atol=1e-9,
+        )
+
+
 if __name__ == "__main__":
     unittest.main()

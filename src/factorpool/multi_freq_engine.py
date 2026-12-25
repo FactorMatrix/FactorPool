@@ -28,6 +28,8 @@ from .backtest import (
 from .consolidators import BaseConsolidator
 from .data.catalog import DataCatalog
 from .data.factor_bridge import (
+    build_catalog_from_config,
+    discover_union_symbols,
     FactorPanel,
     iter_factor_panel_chunks,
     load_factor_panel,
@@ -406,6 +408,7 @@ def run_streaming_simulation(
     chunk_days: int = 30,
     catalog: DataCatalog | None = None,
     dynamic_forward_adjust: bool = True,
+    fixed_symbols: Sequence[str] | None = None,
 ) -> dict[str, Any]:
     """Formal streaming entry point: iter_factor_panel_chunks -> FactorComputeEngine -> SimulationSession."""
     indicator = indicator_cls(**dict(parsed.get("factor_params") or {}))
@@ -426,6 +429,7 @@ def run_streaming_simulation(
         warmup_bars=warmup_bars,
         future_bars=max(2, delay + 2),
         catalog=catalog,
+        fixed_symbols=fixed_symbols,
     )
     return simulate_chunks(
         indicator,
@@ -463,19 +467,30 @@ def run_unified_simulation(
         else settings.get("chunk_days") or data.get("chunk_days")
     )
     base_freq_check = str(settings.get("frequency") or data.get("frequency") or "1d")
+    cat_resolved = catalog
+    union_syms: list[str] | None = None
+    if (
+        panel is None
+        and prepared_market is None
+        and base_freq_check.lower() not in ("1d", "d", "daily", "day", "1w", "w", "weekly", "1m_cal", "monthly")
+    ):
+        cat_resolved = build_catalog_from_config(data, catalog=catalog)
+        union_syms = discover_union_symbols(settings, data, catalog=cat_resolved)
     eff_chunk_days = resolve_auto_chunk_days(
         str(settings.get("start_date") or data.get("factor_start") or ""),
         str(settings.get("end_date") or data.get("factor_end") or ""),
         base_freq_check,
         int(explicit_chunk) if explicit_chunk is not None else None,
+        n_symbols=len(union_syms) if union_syms else None,
     )
     if panel is None and prepared_market is None and eff_chunk_days is not None and int(eff_chunk_days) > 0:
         return run_streaming_simulation(
             indicator_cls,
             parsed,
             chunk_days=int(eff_chunk_days),
-            catalog=catalog,
+            catalog=cat_resolved,
             dynamic_forward_adjust=dynamic_forward_adjust,
+            fixed_symbols=union_syms,
         )
 
     indicator = indicator_cls(**dict(parsed.get("factor_params") or {}))

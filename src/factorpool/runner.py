@@ -145,17 +145,6 @@ def panel_from_payload(
         q_fields = tuple(quotes.get("fields", ()))
         sym_lookup = {s: idx for idx, s in enumerate(q_symbols)}
         col_indices = [sym_lookup.get(s, -1) for s in symbols]
-        stored_adj = quotes.get("adjustment")
-        q_ratio = None
-        if stored_adj is not None and "q" in stored_adj:
-            raw_q = np.asarray(stored_adj["q"], dtype=np.float64)[:n_t]
-            if q_symbols == list(symbols):
-                q_ratio = raw_q
-            else:
-                q_ratio = np.ones((n_t, n_s), dtype=np.float64)
-                for dst, src in enumerate(col_indices):
-                    if src >= 0:
-                        q_ratio[:, dst] = raw_q[:, src]
         for f_idx, fname in enumerate(q_fields):
             if q_symbols == list(symbols):
                 mat = np.ascontiguousarray(q_values[f_idx], dtype=np.float64)
@@ -164,12 +153,6 @@ def panel_from_payload(
                 for dst, src in enumerate(col_indices):
                     if src >= 0:
                         mat[:, dst] = q_values[f_idx, :, src]
-            if q_ratio is not None:
-                if fname in PRICE_FIELDS:
-                    mat = mat * q_ratio
-                elif fname == "volume":
-                    with np.errstate(divide="ignore", invalid="ignore"):
-                        mat = np.where(q_ratio > 0, mat / q_ratio, np.nan)
             field_arrays[fname] = np.ascontiguousarray(mat, dtype=np.float64)
     else:
         field_names: list[str] = []
@@ -430,17 +413,45 @@ def run(directory: str | Path, *, factory=None) -> dict[str, Any]:
             trading_day_id=panel.trading_day_ids,
             day_labels=panel.dates,
         )
-        quotes_pre_adjusted = bool(
+        precomputed_adj: dict[str, Any] | None = None
+        if (
             isinstance(payload.get("quotes"), dict)
             and isinstance(payload["quotes"].get("adjustment"), dict)
             and "q" in payload["quotes"]["adjustment"]
-        )
+        ):
+            stored_adj = payload["quotes"]["adjustment"]
+            q_symbols = list(payload["quotes"]["symbols"])
+            n_h = panel.n_times
+            raw_q = np.asarray(stored_adj["q"], dtype=np.float64)[:n_h]
+            raw_seg = (
+                np.asarray(stored_adj["segment"], dtype=np.int64)[:n_h]
+                if "segment" in stored_adj
+                else np.zeros_like(raw_q, dtype=np.int64)
+            )
+            if q_symbols == symbols:
+                aligned_q = np.ascontiguousarray(raw_q, dtype=np.float64)
+                aligned_seg = np.ascontiguousarray(raw_seg, dtype=np.int64)
+            else:
+                q_lookup = {s: idx for idx, s in enumerate(q_symbols)}
+                aligned_q = np.ones((n_h, len(symbols)), dtype=np.float64)
+                aligned_seg = np.zeros((n_h, len(symbols)), dtype=np.int64)
+                for dst, sym in enumerate(symbols):
+                    src = q_lookup.get(sym, -1)
+                    if src >= 0:
+                        aligned_q[:, dst] = raw_q[:, src]
+                        aligned_seg[:, dst] = raw_seg[:, src]
+            precomputed_adj = {
+                "dates": panel.trading_day_ids,
+                "q": aligned_q,
+                "segment": aligned_seg,
+            }
 
         t_calc = time.perf_counter()
         fres = compute_factor_on_panel(
             indicator,
             panel,
-            dynamic_forward_adjust=not quotes_pre_adjusted,
+            dynamic_forward_adjust=True,
+            precomputed_adjustment=precomputed_adj,
         )
         timings["calculate"] = time.perf_counter() - t_calc
         log("calculate", progress=1)
@@ -460,7 +471,7 @@ def run(directory: str | Path, *, factory=None) -> dict[str, Any]:
             overridden_fields=request.get("overridden_fields"),
             factor_result=fres,
             prepared_market=market,
-            dynamic_forward_adjust=not quotes_pre_adjusted,
+            dynamic_forward_adjust=True,
         )
         timings["simulate"] = time.perf_counter() - t_sim
 
