@@ -22,10 +22,9 @@ SETTINGS_SCOPE = (
 
 
 def _decayed(factors, members, period):
-    """Apply C++20 native ts.decay_linear over valid in-member factor observations."""
-    from .data.factor_bridge import FactorPanel
+    """Apply C++20 native ts.decay_linear per day with symbol-axis resets on non-members."""
     from .entry import PythonIndicator
-    from .factor_engine import FactorComputeEngine
+    from .factor_engine import FrameInput
 
     class LinearDecay(PythonIndicator):
         def __init__(self, period_val):
@@ -38,31 +37,32 @@ def _decayed(factors, members, period):
             return self.is_ready
 
     n_t, n_s = factors.shape
+    output = np.full(factors.shape, np.nan, dtype=np.float64)
     if n_t == 0 or n_s == 0:
-        return np.full(factors.shape, np.nan, dtype=np.float64)
+        return output
+    ind = LinearDecay(period)
     width = len(str(max(0, n_s - 1)))
     symbols = [f"factor-{n:0{width}d}" for n in range(n_s)]
     epoch = date(2000, 1, 1)
-    dates = [(epoch + timedelta(days=t)).isoformat() for t in range(n_t)]
-    timestamps = np.array([np.datetime64(f"{d}T15:00:00", "ns") for d in dates])
-    masked = np.where(members & np.isfinite(factors), factors, np.nan).astype(np.float64, copy=False)
-    panel = FactorPanel(
-        timestamps=timestamps,
-        dates=dates,
-        symbols=symbols,
-        fields={"value": masked},
-        valid_mask=np.ascontiguousarray(members, dtype=bool),
-        signal_mask=np.ones(n_t, dtype=bool),
-        frequency="1d",
-        start_date=dates[0],
-        end_date=dates[-1],
-        snapshot_id="",
-        datasets_used=["simulation/alpha_decay"],
-        source_type="internal",
-    )
-    engine = FactorComputeEngine(LinearDecay(period))
-    res = engine.execute_panel(panel)
-    return np.ascontiguousarray(res.values, dtype=np.float64)
+    prev_mask = None
+    col_idx = np.empty(0, dtype=np.intp)
+    axis = []
+    for t in range(n_t):
+        row_mask = members[t]
+        if prev_mask is None or not np.array_equal(row_mask, prev_mask):
+            col_idx = np.flatnonzero(row_mask)
+            axis = [symbols[n] for n in col_idx]
+            ind._set_symbols(axis)
+            prev_mask = row_mask
+        if col_idx.size == 0:
+            continue
+        ind._begin_step("default")
+        row = np.asarray(factors[t, col_idx], dtype=np.float64)
+        vec = np.where(np.isfinite(row), row, np.nan)
+        dt = epoch + timedelta(days=t)
+        ind.update(FrameInput(time=dt, end_time=dt, symbols=axis, _fields={"value": vec}))
+        output[t, col_idx] = np.asarray(ind.value, dtype=np.float64)
+    return output
 
 
 def alpha_targets(full_factors, full_membership, settings, *, details=None, trace_indices=(),

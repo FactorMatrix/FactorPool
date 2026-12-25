@@ -20,7 +20,7 @@ services:
       context: .
       dockerfile: tools/docker/Dockerfile
       args:
-        FT_ENV_IMAGE: ${FT_ENV_IMAGE:-factortrader/platform:20261105-factortrader-48804c66-r1}
+        PYTHON_BASE_IMAGE: ${PYTHON_BASE_IMAGE:-python:3.11-slim}
     restart: unless-stopped
     depends_on:
       db:
@@ -58,7 +58,7 @@ services:
       context: .
       dockerfile: services/data_service/Dockerfile
       args:
-        FT_ENV_IMAGE: ${FT_ENV_IMAGE:-factortrader/platform:20261105-factortrader-48804c66-r1}
+        PYTHON_BASE_IMAGE: ${PYTHON_BASE_IMAGE:-python:3.11-slim}
     restart: unless-stopped
     depends_on:
       db:
@@ -92,7 +92,7 @@ services:
       dockerfile: tools/docker/Dockerfile
       target: worker
       args:
-        FT_ENV_IMAGE: ${FT_ENV_IMAGE:-factortrader/platform:20261105-factortrader-48804c66-r1}
+        PYTHON_BASE_IMAGE: ${PYTHON_BASE_IMAGE:-python:3.11-slim}
     restart: unless-stopped
     depends_on:
       backend:
@@ -137,7 +137,7 @@ services:
   market-import:
     profiles: [tools]
     image: factorpool/data-service:${FACTORPOOL_RELEASE:?}
-    entrypoint: [python3, -m, services.data_service.importers.fqdb]
+    entrypoint: [python3, -m, services.data_service.importers.dataset]
     command: [--catalog-root, /data/fqdb/catalog, --data-root, /data/fqdb/data]
     environment:
       FACTORPOOL_DB_PASSWORD: ${FACTORPOOL_DB_PASSWORD}

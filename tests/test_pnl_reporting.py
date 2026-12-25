@@ -12,8 +12,10 @@ from factorpool.settings import normalize_settings
 
 
 def config():
-    return dict(base=dict(start_date='2024-01-02', end_date='2024-01-04'),
-                data=dict(provider='fixture', universe='fixture'))
+    return dict(
+        settings=dict(start_date='2024-01-02', end_date='2024-01-04', universe='fixture'),
+        data=dict(provider='fixture'),
+        factor=dict())
 
 
 def brain_reference(book, turnover, annual_days=252):
@@ -51,10 +53,12 @@ class PnlReportingTests(unittest.TestCase):
         self.assertEqual(parsed['analysis']['pnl_unit'], 'BOOK')
         self.assertEqual(parsed['analysis']['trace_dates'], [])
         self.assertEqual(parsed['source_config'], source)
-        source['analysis'] = dict(book_size=20000000, pnl_unit='USD', trace_dates=['20240104', '2024-01-02'])
-        parsed = normalize_config(source)
-        self.assertEqual(parsed['analysis']['trace_dates'], ['2024-01-02', '2024-01-04'])
-        self.assertEqual(parsed['source_config']['analysis']['trace_dates'], ['20240104', '2024-01-02'])
+        from factorpool.reporting_options import monetary_options, trace_dates
+        analysis = dict(book_size=20000000, pnl_unit='USD', trace_dates=['20240104', '2024-01-02'])
+        monetary_options(analysis)
+        normalized_dates = trace_dates(analysis, '2024-01-02', '2024-01-04')
+        self.assertEqual(normalized_dates, ['2024-01-02', '2024-01-04'])
+        self.assertEqual(analysis['trace_dates'], ['20240104', '2024-01-02'])
 
     def test_invalid_book_labels_and_trace_dates_are_rejected(self):
         for key, value in [('book_size', 0), ('book_size', True), ('book_size', -1),

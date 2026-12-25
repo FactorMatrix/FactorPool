@@ -46,9 +46,10 @@ class DataUploadTests(unittest.TestCase):
             source_code='from factorpool import PythonIndicator\nclass Factor(PythonIndicator):\n'
                         '    def update(self, input):\n        self.value = input.volume\n        return True\n'
                         'if __name__ == "__main__":\n    Factor.run()\n',
-            workspace_config=dict(base=dict(start_date='2024-01-02',end_date='2024-01-04'),
-                data=dict(provider='fixture',universe='fixture'),
-                analysis=dict(groups=3,horizons=[1],decay_steps=1,entry='signal_close',exit='next_close')))
+            workspace_config=dict(
+                settings=dict(start_date='2024-01-02', end_date='2024-01-04', universe='fixture'),
+                data=dict(provider='fixture'),
+                factor=dict()))
         with tempfile.TemporaryDirectory() as directory:
             path=Path(directory)
             (path/'request.json').write_text(json.dumps(request))
@@ -62,7 +63,8 @@ class DataUploadTests(unittest.TestCase):
         self.assertTrue(stub.finalized)
         self.assertEqual(len(stub.rows),9)
         self.assertEqual([row['symbol'] for row in stub.rows],['A','B','C']*3)
-        self.assertTrue(all(type(row['group']) is float for row in stub.rows))
+        self.assertTrue(all(row['group'] is None for row in stub.rows))
+        self.assertEqual([row['value'] for row in stub.rows],[10.0,20.0,30.0]*3)
         self.assertEqual([row['date'] for row in stub.rows],['2024-01-02']*3+['2024-01-03']*3+['2024-01-04']*3)
 
     def test_integral_float_group_boundaries_and_null(self):

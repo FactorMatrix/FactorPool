@@ -6,16 +6,14 @@ import sys
 import tempfile
 import unittest
 
-from factortrader import PythonIndicator as SharedIndicator
-from factorpool.adapter import IndicatorAdapter
 from factorpool.runner import load_factor
 from factorpool.script import ScriptError, parse_source
 
 
 def source(expression):
     return ('from factorpool import PythonIndicator\n'
-            'config={"base":{"start_date":"2024-01-02","end_date":"2024-01-03"},'
-            '"data":{"provider":"fixture","universe":"fixture"}}\n'
+            'config={"settings":{"start_date":"2024-01-02","end_date":"2024-01-03","universe":"fixture"},'
+            '"data":{"provider":"fixture"},"factor":{}}\n'
             'class Factor(PythonIndicator):\n'
             '    def update(self,input):\n'
             f'        self.value={expression}\n'
@@ -67,8 +65,8 @@ class FrontendIngressTests(unittest.TestCase):
                 'if __name__ == "__main__":\n    Factor.run()\n')
         child = subprocess.run([sys.executable, '-m', 'factorpool.script'],
             input=json.dumps({'source_code':text, 'workspace_config':{
-                'base':{'start_date':'2024-01-02','end_date':'2024-01-03'},
-                'data':{'provider':'fixture','universe':'fixture'}}}),
+                'settings':{'start_date':'2024-01-02','end_date':'2024-01-03','universe':'fixture'},
+                'data':{'provider':'fixture'},'factor':{}}}),
             text=True, capture_output=True)
         self.assertEqual(child.returncode, 0, child.stderr)
         self.assertEqual(json.loads(child.stdout)['factor_class'], 'Factor')
@@ -85,13 +83,16 @@ class FrontendIngressTests(unittest.TestCase):
                 load_factor(path, 'Factor', {})
             self.assertFalse(marker.exists())
 
-    def test_shared_trader_class_cannot_bypass_the_pool_operator_frontend(self):
-        class OldFactor(SharedIndicator):
-            def update(self, input):
-                self.value = input.close
-                return True
-        with self.assertRaisesRegex(TypeError, 'factorpool'):
-            IndicatorAdapter(OldFactor())
+    def test_foreign_base_class_cannot_bypass_the_pool_operator_frontend(self):
+        text = ('from factortrader import PythonIndicator\n'
+                'class OldFactor(PythonIndicator):\n'
+                '    def update(self, input):\n'
+                '        self.value = input.close\n'
+                '        return True\n'
+                'if __name__ == "__main__":\n'
+                '    OldFactor.run()\n')
+        with self.assertRaisesRegex(ScriptError, 'factorpool'):
+            parse_source(text)
 
 
 if __name__ == '__main__':
