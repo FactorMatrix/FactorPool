@@ -8,6 +8,10 @@ __all__ = [
     "const",
     "ts",
     "cs",
+    "load_fqdb_parquet_native",
+    "attach_fqdb_parquet_field",
+    "load_postgres_long_table_native",
+    "NativeRedisFPCLCache",
     "PythonIndicator",
     "IndicatorDataPoint",
     "BaseData",
@@ -44,6 +48,9 @@ def __getattr__(name):
     if name in ("NativeDataset", "NativeSession", "Expr", "field", "const", "ts", "cs"):
         from . import native_sdk
         return getattr(native_sdk, name)
+    if name in ("load_fqdb_parquet_native", "attach_fqdb_parquet_field", "load_postgres_long_table_native", "NativeRedisFPCLCache"):
+        from . import native_io
+        return getattr(native_io, name)
     # Keep the AST-only configuration CLI independent of scientific/native imports.
     if name == "PythonIndicator":
         from .entry import PythonIndicator

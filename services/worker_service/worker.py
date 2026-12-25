@@ -17,6 +17,7 @@ import uuid
 
 from .process_manager import LogTail, ProcessManager, TaskStopped
 from .task_client import LeaseLost, TaskClient
+from .resident_runner import ResidentNativeRuntime
 
 
 LOGGER = logging.getLogger("factorpool.worker")
@@ -104,7 +105,8 @@ class LeaseHeartbeat:
 
 class Worker:
     def __init__(self, client=None, *, concurrency=None, root=None, poll_seconds=None,
-                 heartbeat_seconds=None, data_factory=None, process_manager=None):
+                 heartbeat_seconds=None, data_factory=None, process_manager=None,
+                 resident_runtime=None):
         self.client = client or TaskClient(timeout=float(os.getenv("FACTORPOOL_WORKER_HTTP_TIMEOUT", "3")))
         self.concurrency = int(concurrency if concurrency is not None
                                else os.getenv("FACTORPOOL_WORKER_CONCURRENCY", "1"))
@@ -121,6 +123,7 @@ class Worker:
             raise ValueError("Invalid worker id")
         self.data_factory = data_factory
         self.process_manager = process_manager or ProcessManager()
+        self.resident_runtime = resident_runtime if resident_runtime is not None else ResidentNativeRuntime()
         self.stopping = threading.Event()
         self.executor = ThreadPoolExecutor(max_workers=self.concurrency, thread_name_prefix="research-task")
         self.active = {}
@@ -134,7 +137,8 @@ class Worker:
         healthy = (self.started and not self.stopping.is_set()
                    and time.monotonic() - self.last_poll < max(15, self.client.timeout * 2 + self.poll_seconds))
         return {"status": "UP" if healthy else "DOWN", "worker_id": self.worker_id,
-                "active": active, "capacity": self.concurrency}
+                "active": active, "capacity": self.concurrency,
+                "resident_runtime": self.resident_runtime.stats()}
 
     def run(self):
         self.started = True
@@ -273,9 +277,12 @@ class Worker:
 
                 def run_process():
                     try:
-                        self.process_manager.run(directory, float(task["timeout_seconds"]),
-                            stopping=_ProcessStop(self.stopping, process_stop, heartbeat.timed_out),
-                            cancelling=heartbeat.cancelling, lost=heartbeat.lost, logs=logs)
+                        if self.resident_runtime.can_execute_snapshot(task["snapshot"]):
+                            self.resident_runtime.execute_native_snapshot(task["snapshot"], directory)
+                        else:
+                            self.process_manager.run(directory, float(task["timeout_seconds"]),
+                                stopping=_ProcessStop(self.stopping, process_stop, heartbeat.timed_out),
+                                cancelling=heartbeat.cancelling, lost=heartbeat.lost, logs=logs)
                     except BaseException as error:
                         process_errors.append(error if isinstance(error, Exception)
                                               else RuntimeError("Research process control failed"))
