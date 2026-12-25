@@ -521,6 +521,7 @@ def load_factor_panel(
     future_bars: int = 0,
     *,
     catalog: DataCatalog | None = None,
+    fixed_symbols: Sequence[str] | None = None,
 ) -> FactorPanel:
     """Load an aligned multi-dataset, multi-frequency FactorPanel for Indicator & Simulation."""
     frequency = str(settings.get("frequency") or data.get("frequency") or "1d")
@@ -645,10 +646,20 @@ def load_factor_panel(
         )
 
     # Build vectorized (T, N) matrices via categorical index mapping (fast, no pivot overhead)
-    ts_cat = pd.Categorical(aligned["_ts"])
-    sym_cat = pd.Categorical(aligned["_inst_str"])
+    if fixed_symbols is not None:
+        fixed_list = [str(s) for s in fixed_symbols]
+        sym_cat_raw = pd.Categorical(aligned["_inst_str"], categories=fixed_list)
+        keep_sym = sym_cat_raw.codes >= 0
+        if not bool(keep_sym.all()):
+            aligned = aligned.loc[keep_sym].reset_index(drop=True)
+        ts_cat = pd.Categorical(aligned["_ts"])
+        sym_cat = pd.Categorical(aligned["_inst_str"], categories=fixed_list)
+        unique_syms = fixed_list
+    else:
+        ts_cat = pd.Categorical(aligned["_ts"])
+        sym_cat = pd.Categorical(aligned["_inst_str"])
+        unique_syms = sym_cat.categories.astype(str).tolist()
     unique_ts = ts_cat.categories.to_numpy(dtype="datetime64[ns]")
-    unique_syms = sym_cat.categories.astype(str).tolist()
 
     # Formal trading-day mapping (supports explicit trading_day column & futures night sessions)
     from ..backtest import build_trading_day_ids
@@ -767,6 +778,48 @@ def load_factor_panel(
     )
 
 
+def _discover_union_symbols(
+    settings: dict[str, Any],
+    data: dict[str, Any],
+    *,
+    warmup_bars: int,
+    future_bars: int,
+    catalog: DataCatalog | None,
+) -> list[str] | None:
+    """Discover the sorted union symbol axis across the full streaming range so every chunk
+    shares an identical aligned symbol axis (handling IPOs & delistings cleanly across chunks)."""
+    universe = settings.get("universe", data.get("universe"))
+    if universe not in (None, "ALL_A", "all_a_dynamic", "fixture"):
+        return sorted({str(s) for s in universe})
+    try:
+        frequency = str(settings.get("frequency") or data.get("frequency") or "1d")
+        first = date.fromisoformat(str(settings.get("start_date") or data["factor_start"])).isoformat()
+        last = date.fromisoformat(str(settings.get("end_date") or data["factor_end"])).isoformat()
+        cat = build_catalog_from_config(data, catalog=catalog)
+        reader = DataReader(cat)
+        bindings = parse_field_bindings(dict(data.get("fields") or {}))
+        primary_ds = _choose_primary_dataset(bindings, cat, frequency)
+        expanded_start, expanded_end = _expand_window(
+            cat, primary_ds, first, last, frequency, warmup_bars, future_bars
+        )
+        read_end = f"{expanded_end} 23:59:59" if frequency != "1d" else expanded_end
+        df, meta = reader.read(
+            primary_ds,
+            fields=[],
+            instruments=None,
+            start_date=expanded_start,
+            end_date=read_end,
+        )
+        if df.empty:
+            return None
+        inst_col = meta.instrument_column or "instrument"
+        if inst_col not in df.columns:
+            return None
+        return sorted(df[inst_col].astype(str).unique().tolist())
+    except Exception:
+        return None
+
+
 def iter_factor_panel_chunks(
     settings: dict[str, Any],
     data: dict[str, Any],
@@ -776,11 +829,23 @@ def iter_factor_panel_chunks(
     future_bars: int = 0,
     catalog: DataCatalog | None = None,
 ) -> Iterator[FactorPanel]:
-    """Stream FactorPanels in date chunks to bound memory on multi-year intraday datasets."""
+    """Stream FactorPanels in date chunks to bound memory on multi-year intraday datasets.
+
+    Pre-discovers the union sorted symbol axis so IPOs, delistings, dynamic forward
+    adjustment, Consolidators, and C++20 SimulationSession remain bit-exact across chunks.
+    """
     start = date.fromisoformat(str(settings.get("start_date") or data["factor_start"]))
     end = date.fromisoformat(str(settings.get("end_date") or data["factor_end"]))
     if end < start:
         raise ValueError("End precedes start")
+    cat = build_catalog_from_config(data, catalog=catalog)
+    union_syms = _discover_union_symbols(
+        settings,
+        data,
+        warmup_bars=warmup_bars,
+        future_bars=future_bars,
+        catalog=cat,
+    )
     step = max(1, int(chunk_days))
     cursor = start
     is_first = True
@@ -794,7 +859,8 @@ def iter_factor_panel_chunks(
                 data,
                 warmup_bars=warmup_bars if is_first else 0,
                 future_bars=future_bars if is_last else 0,
-                catalog=catalog,
+                catalog=cat,
+                fixed_symbols=union_syms,
             )
             is_first = False
         except ValueError as exc:

@@ -92,14 +92,19 @@ def encode_chunk(axes, ordinal, values, valid, ready, reasons, forward_returns, 
                     np.packbits(warmed, bitorder='little').tobytes(), codes.tobytes()))
     if codec not in ('raw', 'zlib', 'lz4'):
         raise ValueError('Unknown result matrix codec')
-    header = _json(dict(format=FORMAT, axes_sha256=axes['_sha256'], ordinal=ordinal,
-                        row_count=count, raw_bytes=len(raw), codec=codec,
-                        sha256=hashlib.sha256(raw).hexdigest()))
-    if codec == 'lz4':
-        import lz4.frame
-        encoded = lz4.frame.compress(raw, compression_level=0, content_checksum=True, store_size=True)
+    eff_codec = codec
+    if eff_codec == 'lz4':
+        try:
+            import lz4.frame
+            encoded = lz4.frame.compress(raw, compression_level=0, content_checksum=True, store_size=True)
+        except ImportError:
+            eff_codec = 'zlib'
+            encoded = zlib.compress(raw, 1)
     else:
-        encoded = zlib.compress(raw, 1) if codec == 'zlib' else raw
+        encoded = zlib.compress(raw, 1) if eff_codec == 'zlib' else raw
+    header = _json(dict(format=FORMAT, axes_sha256=axes['_sha256'], ordinal=ordinal,
+                        row_count=count, raw_bytes=len(raw), codec=eff_codec,
+                        sha256=hashlib.sha256(raw).hexdigest()))
     return CHUNK_MAGIC + struct.pack('!I', len(header)) + header + encoded
 
 

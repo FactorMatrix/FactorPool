@@ -38,6 +38,7 @@ from .factor_engine import (
     FrameInput,
     compute_factor_on_panel,
     compute_warmup_bars,
+    resolve_auto_chunk_days,
 )
 
 
@@ -456,10 +457,17 @@ def run_unified_simulation(
     """
     settings = parsed["settings"]
     data = parsed["data"]
-    eff_chunk_days = (
+    explicit_chunk = (
         chunk_days
         if chunk_days is not None
         else settings.get("chunk_days") or data.get("chunk_days")
+    )
+    base_freq_check = str(settings.get("frequency") or data.get("frequency") or "1d")
+    eff_chunk_days = resolve_auto_chunk_days(
+        str(settings.get("start_date") or data.get("factor_start") or ""),
+        str(settings.get("end_date") or data.get("factor_end") or ""),
+        base_freq_check,
+        int(explicit_chunk) if explicit_chunk is not None else None,
     )
     if panel is None and prepared_market is None and eff_chunk_days is not None and int(eff_chunk_days) > 0:
         return run_streaming_simulation(
