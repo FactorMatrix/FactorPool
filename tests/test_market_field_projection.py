@@ -182,7 +182,7 @@ class FieldProjectionTests(unittest.TestCase):
                 store.load(dict(self.data, universe=['A']), 1, 0, fields=fields, source=_Connection(self.matrix))
 
     def test_derived_status_tiles_use_one_byte_and_preserve_identity_validation(self):
-        from services.data_service.market_store import STORAGE_FORMAT, field_catalog
+        from market_fixtures import STORAGE_FORMAT, field_catalog
         metadata = dict(snapshot_id='shape-test', symbols=[f'S{n:05d}' for n in range(1024)],
                         dates=[(date(2024, 1, 1)+timedelta(days=n)).isoformat() for n in range(64)],
                         manifest=dict(storage_format=STORAGE_FORMAT, field_catalog=field_catalog()),

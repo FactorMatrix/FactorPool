@@ -1,11 +1,55 @@
-"""Publish in-memory test quotes using the current four-table field contract."""
+"""Publish in-memory test quotes using the four-table field contract."""
 import hashlib
+import re
 import numpy as np
 
-from factorpool.data_client.contract import FIELDS, SERVED_FIELDS, market_field
+from factorpool.data_client.contract import BOOLEAN_FIELDS, FIELDS, SERVED_FIELDS, json_bytes, market_field
 from factorpool.market_adjustment import adjustment_policy, derive_adjustment
 from factorpool.market_returns import return_policy
-from services.data_service.market_store import STORAGE_FORMAT, block_digest, field_catalog
+
+STORAGE_FORMAT = "field-blocks-v1"
+_BAR_TABLE = "cn_stock_daily_bar"
+_RETURN_TABLE = "cn_stock_daily_return"
+_ADJUSTMENT_TABLE = "cn_stock_daily_adj_factor"
+_INPUT_TABLE = "cn_stock_factor_input"
+_ADJUSTMENT_DTYPES = {
+    "__adj_factor__": "<f8",
+    "__q__": "<f8",
+    "__segment__": "<i8",
+    "__adj_known__": "|u1",
+}
+_BASE_DTYPES = {field: "<f8" for field in FIELDS}
+_BASE_DTYPES.update({field: "|u1" for field in BOOLEAN_FIELDS})
+_BASE_DTYPES.update(_ADJUSTMENT_DTYPES)
+_EXTRA_NAME = re.compile(r"[A-Za-z][A-Za-z0-9_]{0,63}\Z")
+
+
+def _field_table(field):
+    if field == "return":
+        return _RETURN_TABLE
+    if field in _ADJUSTMENT_DTYPES:
+        return _ADJUSTMENT_TABLE
+    if field in FIELDS or field in BOOLEAN_FIELDS:
+        return _BAR_TABLE
+    if isinstance(field, str) and _EXTRA_NAME.fullmatch(field):
+        return _INPUT_TABLE
+    raise ValueError("Invalid supplied factor-input field name")
+
+
+def field_catalog(extra_fields=()):
+    catalog = {field: dict(table=_field_table(field), dtype=dtype)
+               for field, dtype in _BASE_DTYPES.items()}
+    for field in extra_fields:
+        if field in catalog or _field_table(field) != _INPUT_TABLE:
+            raise ValueError("Supplied factor-input field shadows a market field")
+        catalog[field] = dict(table=_INPUT_TABLE, dtype="<f8")
+    return catalog
+
+
+def block_digest(start, count, fields):
+    return hashlib.sha256(
+        json_bytes(dict(start_index=start, row_count=count, fields=fields))
+    ).hexdigest()
 
 
 def field_snapshot(metadata, matrix):
