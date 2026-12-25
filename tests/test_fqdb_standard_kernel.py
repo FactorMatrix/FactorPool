@@ -334,8 +334,9 @@ class FQDBStandardKernelTests(unittest.TestCase):
 
         engine = FactorComputeEngine(FiveMinStdFactor(), dynamic_forward_adjust=True)
         res = engine.execute_panel(panel)
-        # Exactly 1 ex-dividend replay across all 30 minute bars!
-        self.assertEqual(engine._adjuster.exdiv_replay_count, 1)
+        # Handled via C++20 in-place column-selective rescaling with ZERO Python replay!
+        self.assertEqual(engine._adjuster.exdiv_inplace_count, 1)
+        self.assertEqual(engine._adjuster.exdiv_replay_count, 0)
         # On day 2 (indices 20..29), published 5m std_dev on S0 MUST be 0.0 (no fake split jump)
         day2_pubs = np.flatnonzero(res.published_mask[20:]) + 20
         self.assertGreater(len(day2_pubs), 0)

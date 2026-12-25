@@ -1,4 +1,4 @@
-"""A complete value artifact may precede diagnostics, never the final report."""
+"""A complete value artifact precedes simulation completion and final report publication."""
 import hashlib
 import json
 from pathlib import Path
@@ -47,62 +47,64 @@ class RunnerPublicationTests(unittest.TestCase):
         )
 
     def prepare(self, directory):
-        (directory/'request.json').write_text(json.dumps(self.request()))
+        (directory / 'request.json').write_text(json.dumps(self.request()))
 
     def check_artifact(self, directory):
-        marker = json.loads((directory/'values-ready.json').read_text())
+        marker = json.loads((directory / 'values-ready.json').read_text())
         self.assertEqual(marker['version'], 1)
         self.assertEqual(marker['artifact'], 'values.matrix')
         digest, count = hashlib.sha256(), 0
-        for _, rows, _, checksum in iter_result_chunks(directory/'values.matrix'):
+        for _, rows, _, checksum in iter_result_chunks(directory / 'values.matrix'):
             digest.update(bytes.fromhex(checksum))
             count += rows
         self.assertEqual(count, marker['value_count'])
         self.assertEqual(digest.hexdigest(), marker['sha256'])
-        self.assertFalse((directory/'values.matrix.tmp').exists())
-        self.assertFalse((directory/'values-ready.tmp').exists())
+        self.assertFalse((directory / 'values.matrix.tmp').exists())
+        self.assertFalse((directory / 'values-ready.tmp').exists())
         return marker
 
-    def test_closed_artifact_precedes_diagnostics_and_keeps_the_primary_daily_axis(self):
-        diagnostics = runner.build_diagnostics
+    def test_closed_artifact_precedes_simulation_and_uses_unified_cpp20_kernel(self):
+        orig_sim = runner.simulate_panel
         with tempfile.TemporaryDirectory() as temporary:
             directory = Path(temporary)
             self.prepare(directory)
 
             def inspect(*args, **kwargs):
                 marker = self.check_artifact(directory)
-                self.assertFalse((directory/'result.json').exists())
-                self.assertEqual(len(kwargs['primary']['daily']), 11)
+                self.assertFalse((directory / 'result.json').exists())
                 self.assertEqual(marker['value_count'], 33)
-                return diagnostics(*args, **kwargs)
+                return orig_sim(*args, **kwargs)
 
-            with patch.object(runner, 'build_diagnostics', side_effect=inspect):
+            with patch.object(runner, 'simulate_panel', side_effect=inspect):
                 runner.run(directory)
-            report = json.loads((directory/'result.json').read_text())
-            self.assertNotIn('daily', report)
-            self.assertEqual(len(report['diagnostics']['horizons']['1']['dates']), 11)
+            report = json.loads((directory / 'result.json').read_text())
             self.assertEqual(report['metadata']['value_count'], 33)
             self.assertEqual(report['metadata']['execution_mode'], 'unified_cpp20')
-            self.assertEqual(report['metadata']['value_artifact']['sha256'],
-                             self.check_artifact(directory)['sha256'])
+            self.assertEqual(report['metadata']['backtest_kernel'], 'cpp20_sim_engine')
+            self.assertEqual(
+                report['metadata']['value_artifact']['sha256'],
+                self.check_artifact(directory)['sha256'],
+            )
+            self.assertIn('sharpe', report['summary'])
+            self.assertEqual(len(report['series']['dates']), 10)
 
-    def test_diagnostics_failure_leaves_no_success_report(self):
+    def test_simulation_failure_leaves_no_success_report(self):
         with tempfile.TemporaryDirectory() as temporary:
             directory = Path(temporary)
             self.prepare(directory)
-            with patch.object(runner, 'build_diagnostics', side_effect=RuntimeError('diagnostics failed')):
-                with self.assertRaisesRegex(RuntimeError, 'diagnostics failed'):
+            with patch.object(runner, 'simulate_panel', side_effect=RuntimeError('simulation failed')):
+                with self.assertRaisesRegex(RuntimeError, 'simulation failed'):
                     runner.run(directory)
             self.check_artifact(directory)
-            self.assertFalse((directory/'result.json').exists())
+            self.assertFalse((directory / 'result.json').exists())
 
     def test_failed_matrix_write_clears_a_stale_marker_without_publishing_another(self):
         with tempfile.TemporaryDirectory() as temporary:
             directory = Path(temporary)
             self.prepare(directory)
-            (directory/'values-ready.json').write_text('{"version":1}')
+            (directory / 'values-ready.json').write_text('{"version":1}')
             with patch('factorpool.result_matrix.write_result_matrix', side_effect=OSError('matrix write failed')):
                 with self.assertRaisesRegex(OSError, 'matrix write failed'):
                     runner.run(directory)
-            self.assertFalse((directory/'values-ready.json').exists())
-            self.assertFalse((directory/'result.json').exists())
+            self.assertFalse((directory / 'values-ready.json').exists())
+            self.assertFalse((directory / 'result.json').exists())
