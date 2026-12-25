@@ -778,16 +778,22 @@ def load_factor_panel(
     )
 
 
-def _discover_union_symbols(
+def discover_union_symbols(
     settings: dict[str, Any],
     data: dict[str, Any],
     *,
-    warmup_bars: int,
-    future_bars: int,
-    catalog: DataCatalog | None,
+    warmup_bars: int = 0,
+    future_bars: int = 0,
+    catalog: DataCatalog | None = None,
 ) -> list[str] | None:
-    """Discover the sorted union symbol axis across the full streaming range so every chunk
-    shares an identical aligned symbol axis (handling IPOs & delistings cleanly across chunks)."""
+    """Discover the sorted union symbol axis across the full streaming range with O(batch + N_sym) RAM.
+
+    Priority:
+    1. Explicit user universe list.
+    2. Catalog / Adapter metadata or batched PyArrow scanner + ``pc.unique()`` incremental dedup
+       (cached on ``DataCatalog`` so it runs once and is reused across chunks & batch factors).
+    Never materializes a full-history DataFrame.
+    """
     universe = settings.get("universe", data.get("universe"))
     if universe not in (None, "ALL_A", "all_a_dynamic", "fixture"):
         return sorted({str(s) for s in universe})
@@ -796,28 +802,22 @@ def _discover_union_symbols(
         first = date.fromisoformat(str(settings.get("start_date") or data["factor_start"])).isoformat()
         last = date.fromisoformat(str(settings.get("end_date") or data["factor_end"])).isoformat()
         cat = build_catalog_from_config(data, catalog=catalog)
-        reader = DataReader(cat)
         bindings = parse_field_bindings(dict(data.get("fields") or {}))
         primary_ds = _choose_primary_dataset(bindings, cat, frequency)
         expanded_start, expanded_end = _expand_window(
             cat, primary_ds, first, last, frequency, warmup_bars, future_bars
         )
-        read_end = f"{expanded_end} 23:59:59" if frequency != "1d" else expanded_end
-        df, meta = reader.read(
+        syms = cat.discover_instruments(
             primary_ds,
-            fields=[],
-            instruments=None,
             start_date=expanded_start,
-            end_date=read_end,
+            end_date=expanded_end,
         )
-        if df.empty:
-            return None
-        inst_col = meta.instrument_column or "instrument"
-        if inst_col not in df.columns:
-            return None
-        return sorted(df[inst_col].astype(str).unique().tolist())
+        return syms if syms else None
     except Exception:
         return None
+
+
+_discover_union_symbols = discover_union_symbols
 
 
 def iter_factor_panel_chunks(
@@ -828,6 +828,7 @@ def iter_factor_panel_chunks(
     warmup_bars: int = 0,
     future_bars: int = 0,
     catalog: DataCatalog | None = None,
+    fixed_symbols: Sequence[str] | None = None,
 ) -> Iterator[FactorPanel]:
     """Stream FactorPanels in date chunks to bound memory on multi-year intraday datasets.
 
@@ -839,12 +840,16 @@ def iter_factor_panel_chunks(
     if end < start:
         raise ValueError("End precedes start")
     cat = build_catalog_from_config(data, catalog=catalog)
-    union_syms = _discover_union_symbols(
-        settings,
-        data,
-        warmup_bars=warmup_bars,
-        future_bars=future_bars,
-        catalog=cat,
+    union_syms = (
+        sorted({str(s) for s in fixed_symbols})
+        if fixed_symbols is not None
+        else discover_union_symbols(
+            settings,
+            data,
+            warmup_bars=warmup_bars,
+            future_bars=future_bars,
+            catalog=cat,
+        )
     )
     step = max(1, int(chunk_days))
     cursor = start

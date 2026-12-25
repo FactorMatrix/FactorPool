@@ -322,6 +322,19 @@ class CompositeDataAdapter:
     def trading_days(self, dataset_id: str) -> list[str]:
         return self._resolve_adapter(dataset_id).trading_days(dataset_id.strip("/"))
 
+    def discover_instruments(
+        self,
+        dataset_id: str,
+        *,
+        start_date: str | None = None,
+        end_date: str | None = None,
+    ) -> list[str]:
+        adapter = self._resolve_adapter(dataset_id)
+        fn = getattr(adapter, "discover_instruments", None)
+        if callable(fn):
+            return list(fn(dataset_id.strip("/"), start_date=start_date, end_date=end_date))
+        return []
+
     def read_range(
         self,
         dataset: DatasetMetadata,

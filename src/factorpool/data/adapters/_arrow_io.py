@@ -389,3 +389,113 @@ def iter_arrow_dataset_batches(
             dataset=dataset.dataset_id,
             hint=str(exc),
         ) from exc
+
+
+def discover_arrow_dataset_instruments(
+    arrow_ds: ds.Dataset,
+    dataset: DatasetMetadata,
+    *,
+    start_date: str | None = None,
+    end_date: str | None = None,
+    batch_size: int = 262144,
+) -> list[str]:
+    """Discover unique sorted instrument IDs via batched PyArrow scanning with O(batch + N_sym) RAM.
+
+    Never materializes a full-history DataFrame or full Arrow table.
+    """
+    import pyarrow.compute as pc
+
+    inst_col = dataset.instrument_column
+    schema = arrow_ds.schema
+    if not inst_col or inst_col not in schema.names:
+        return []
+    date_filter_col = resolve_date_filter_column(dataset)
+    filter_expr = build_arrow_filter_expression(
+        schema,
+        instrument_col=None,
+        instruments=None,
+        date_col=date_filter_col,
+        start_date=start_date,
+        end_date=end_date,
+        date_encoding=dataset.date_encoding,
+    )
+    need_post_date = bool(
+        date_filter_col
+        and date_filter_col in schema.names
+        and (start_date or end_date)
+        and filter_expr is None
+    )
+    scan_cols = [inst_col] + ([date_filter_col] if need_post_date and date_filter_col != inst_col else [])
+    seen: set[str] = set()
+    try:
+        scanner = arrow_ds.scanner(
+            columns=scan_cols,
+            filter=filter_expr,
+            batch_size=max(1024, int(batch_size)),
+        )
+        for batch in scanner.to_batches():
+            if batch.num_rows == 0:
+                continue
+            if need_post_date:
+                df = post_filter_dataframe(
+                    batch.to_pandas(),
+                    dataset,
+                    instruments=None,
+                    date_filter_col=date_filter_col,
+                    start_date=start_date,
+                    end_date=end_date,
+                    output_cols=[inst_col],
+                )
+                if not df.empty:
+                    for val in df[inst_col].dropna().unique().tolist():
+                        seen.add(str(val))
+            else:
+                col = batch.column(inst_col)
+                uniq = pc.unique(col)
+                for val in uniq.to_pylist():
+                    if val is not None:
+                        seen.add(str(val))
+    except FactorPoolComputeError:
+        raise
+    except Exception as exc:
+        raise FactorPoolComputeError(
+            ErrorCode.DATA_READ_ERROR,
+            f"Parquet 标的发现失败: {dataset.dataset_id}",
+            dataset=dataset.dataset_id,
+            hint=str(exc),
+        ) from exc
+    return sorted(seen)
+
+
+def discover_arrow_dataset_trading_days(
+    arrow_ds: ds.Dataset,
+    dataset: DatasetMetadata,
+    *,
+    batch_size: int = 262144,
+) -> list[str]:
+    """Discover unique sorted ISO trading days via batched PyArrow scanning without full table load."""
+    import pyarrow.compute as pc
+
+    date_col = dataset.date_column or dataset.time_column
+    schema = arrow_ds.schema
+    if not date_col or date_col not in schema.names:
+        return []
+    enc = (dataset.date_encoding or "").strip().lower()
+    days: set[str] = set()
+    scanner = arrow_ds.scanner(columns=[date_col], batch_size=max(1024, int(batch_size)))
+    for batch in scanner.to_batches():
+        if batch.num_rows == 0:
+            continue
+        uniq = pc.unique(batch.column(0))
+        if len(uniq) == 0:
+            continue
+        series = uniq.to_pandas()
+        if enc == "yyyymmdd" and pd.api.types.is_integer_dtype(series.dtype):
+            for v in series.dropna().tolist():
+                s_val = f"{int(v):08d}"
+                if len(s_val) == 8:
+                    days.add(f"{s_val[:4]}-{s_val[4:6]}-{s_val[6:8]}")
+        else:
+            parsed = pd.to_datetime(series, errors="coerce").dropna().dt.strftime("%Y-%m-%d").unique().tolist()
+            days.update(parsed)
+    return sorted(days)

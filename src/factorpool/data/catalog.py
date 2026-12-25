@@ -61,6 +61,7 @@ class DataCatalog:
                 semantics_overrides=semantics_overrides,
             )
             self.adapter = CompositeDataAdapter([self._parquet_adapter, fqdb_adapter])
+        self._instruments_cache: dict[tuple[str, str | None, str | None], list[str]] = {}
 
     def register_parquet(
         self,
@@ -151,6 +152,41 @@ class DataCatalog:
 
     def trading_days(self, dataset_id: str) -> list[str]:
         return self.adapter.trading_days(dataset_id)
+
+    def discover_instruments(
+        self,
+        dataset_id: str,
+        *,
+        start_date: str | None = None,
+        end_date: str | None = None,
+    ) -> list[str]:
+        ds_id = dataset_id.strip("/")
+        key = (ds_id, start_date, end_date)
+        if key in self._instruments_cache:
+            return list(self._instruments_cache[key])
+        fn = getattr(self.adapter, "discover_instruments", None)
+        if callable(fn):
+            syms = list(fn(ds_id, start_date=start_date, end_date=end_date))
+        else:
+            meta = self.get_dataset(ds_id)
+            inst_col = meta.instrument_column
+            if not inst_col:
+                syms = []
+            else:
+                seen: set[str] = set()
+                for batch_df in self.adapter.read_batches(
+                    meta,
+                    columns=[inst_col],
+                    start_date=start_date,
+                    end_date=end_date,
+                    batch_size=262144,
+                ):
+                    if inst_col in batch_df.columns and not batch_df.empty:
+                        for v in batch_df[inst_col].dropna().unique().tolist():
+                            seen.add(str(v))
+                syms = sorted(seen)
+        self._instruments_cache[key] = syms
+        return list(syms)
 
     def summary(self) -> dict[str, Any]:
         datasets = self.list_datasets()

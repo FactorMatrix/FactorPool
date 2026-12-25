@@ -20,7 +20,11 @@ import pyarrow.dataset as ds
 from ..adapter import AUTO_AXIS, DataAdapter, DatasetMetadata, PeriodPackage, infer_dataset_axes
 from ..errors import ErrorCode, FactorPoolComputeError
 from ..semantics import FieldMetadata, FieldSemantics, classify_field_semantics
-from ._arrow_io import iter_arrow_dataset_batches, read_arrow_dataset_range
+from ._arrow_io import (
+    discover_arrow_dataset_instruments,
+    iter_arrow_dataset_batches,
+    read_arrow_dataset_range,
+)
 
 
 @lru_cache(maxsize=4096)
@@ -126,6 +130,7 @@ class FqdbLocalCatalogAdapter:
         self.semantics_overrides = semantics_overrides or {}
         self._dataset_cache: dict[str, DatasetMetadata] = {}
         self._period_cache: dict[str, list[PeriodPackage]] = {}
+        self._instruments_cache: dict[tuple[str, str | None, str | None], list[str]] = {}
 
     @property
     def is_configured(self) -> bool:
@@ -334,6 +339,59 @@ class FqdbLocalCatalogAdapter:
         for pkg in self.list_periods(dataset_id):
             days.update(pkg.trading_days)
         return sorted(days)
+
+    def discover_instruments(
+        self,
+        dataset_id: str,
+        *,
+        start_date: str | None = None,
+        end_date: str | None = None,
+    ) -> list[str]:
+        ds_id = dataset_id.strip("/")
+        key = (ds_id, start_date, end_date)
+        if key in self._instruments_cache:
+            return list(self._instruments_cache[key])
+        meta = self.get_dataset(ds_id)
+        if not meta.instrument_column:
+            return []
+        # Fast path: if index.json explicitly declares a complete instrument list when no sub-range filter is active
+        try:
+            ds_index = _load_json(self._dataset_dir(ds_id) / "index.json")
+            declared = ds_index.get("instruments")
+            if isinstance(declared, list) and declared and not start_date and not end_date:
+                syms = sorted({str(x) for x in declared if x is not None})
+                self._instruments_cache[key] = syms
+                return list(syms)
+        except Exception:
+            pass
+        files = self._select_period_files(meta, start_date=start_date, end_date=end_date)
+        if not files:
+            self._instruments_cache[key] = []
+            return []
+        seen: set[str] = set()
+        for fpath in files:
+            try:
+                arrow_ds = ds.dataset([str(fpath)], format="parquet")
+                seen.update(
+                    discover_arrow_dataset_instruments(
+                        arrow_ds,
+                        meta,
+                        start_date=start_date,
+                        end_date=end_date,
+                    )
+                )
+            except FactorPoolComputeError:
+                raise
+            except Exception as exc:
+                raise FactorPoolComputeError(
+                    ErrorCode.DATA_READ_ERROR,
+                    f"Parquet 标的发现失败: {ds_id}",
+                    dataset=ds_id,
+                    hint=str(exc),
+                ) from exc
+        syms = sorted(seen)
+        self._instruments_cache[key] = syms
+        return list(syms)
 
     def get_dataset(self, dataset_id: str) -> DatasetMetadata:
         dataset_id = dataset_id.strip("/")
@@ -706,6 +764,29 @@ class FqdbSdkAdapter:
 
     def trading_days(self, dataset_id: str) -> list[str]:
         return []
+
+    def discover_instruments(
+        self,
+        dataset_id: str,
+        *,
+        start_date: str | None = None,
+        end_date: str | None = None,
+    ) -> list[str]:
+        meta = self.get_dataset(dataset_id)
+        inst_col = meta.instrument_column
+        if not inst_col:
+            return []
+        seen: set[str] = set()
+        for batch_df in self.read_batches(
+            meta,
+            columns=[inst_col],
+            start_date=start_date,
+            end_date=end_date,
+        ):
+            if inst_col in batch_df.columns and not batch_df.empty:
+                for val in batch_df[inst_col].dropna().unique().tolist():
+                    seen.add(str(val))
+        return sorted(seen)
 
     def read_range(
         self,

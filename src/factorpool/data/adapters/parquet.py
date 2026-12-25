@@ -26,6 +26,8 @@ from ..adapter import (
 from ..errors import ErrorCode, FactorPoolComputeError
 from ..semantics import FieldMetadata, FieldSemantics, classify_field_semantics
 from ._arrow_io import (
+    discover_arrow_dataset_trading_days,
+    discover_arrow_dataset_instruments,
     _arrow_type_name,
     build_arrow_filter_expression,
     iter_arrow_dataset_batches,
@@ -79,6 +81,7 @@ class ParquetDataAdapter:
         self.semantics_overrides: dict[str, FieldSemantics] = dict(semantics_overrides or {})
         self._entries: dict[str, _RegisteredParquetEntry] = {}
         self._trading_days_cache: dict[str, list[str]] = {}
+        self._instruments_cache: dict[tuple[str, str | None, str | None], list[str]] = {}
         for cfg in datasets or ():
             self.register_dataset(cfg)
 
@@ -326,11 +329,13 @@ class ParquetDataAdapter:
             periods=periods,
         )
         self._trading_days_cache.pop(dataset_id, None)
+        self._instruments_cache = {k: v for k, v in self._instruments_cache.items() if k[0] != dataset_id}
         return metadata
 
     def unregister_dataset(self, dataset_id: str) -> bool:
         ds_id = dataset_id.strip("/")
         self._trading_days_cache.pop(ds_id, None)
+        self._instruments_cache = {k: v for k, v in self._instruments_cache.items() if k[0] != ds_id}
         return self._entries.pop(ds_id, None) is not None
 
     def list_dataset_ids(self) -> list[str]:
@@ -368,17 +373,32 @@ class ParquetDataAdapter:
         if not date_col or date_col not in entry.arrow_dataset.schema.names:
             return []
         try:
-            table = entry.arrow_dataset.to_table(columns=[date_col])
-            series = table.column(0).to_pandas()
-            if (meta.date_encoding or "").strip().lower() == "yyyymmdd" and pd.api.types.is_integer_dtype(series.dtype):
-                days = sorted({f"{int(v):08d}" for v in series.dropna().tolist()})
-                days = [f"{d[:4]}-{d[4:6]}-{d[6:8]}" for d in days if len(d) == 8]
-            else:
-                days = sorted(pd.to_datetime(series, errors="coerce").dropna().dt.strftime("%Y-%m-%d").unique().tolist())
+            days = discover_arrow_dataset_trading_days(entry.arrow_dataset, meta)
         except Exception:
             days = []
         self._trading_days_cache[ds_id] = days
         return days
+
+    def discover_instruments(
+        self,
+        dataset_id: str,
+        *,
+        start_date: str | None = None,
+        end_date: str | None = None,
+    ) -> list[str]:
+        ds_id = dataset_id.strip("/")
+        key = (ds_id, start_date, end_date)
+        if key in self._instruments_cache:
+            return list(self._instruments_cache[key])
+        entry = self._entry(ds_id)
+        syms = discover_arrow_dataset_instruments(
+            entry.arrow_dataset,
+            entry.metadata,
+            start_date=start_date,
+            end_date=end_date,
+        )
+        self._instruments_cache[key] = syms
+        return list(syms)
 
     def read_range(
         self,
