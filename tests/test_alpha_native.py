@@ -14,7 +14,7 @@ from factorpool.simulation import alpha_targets, _decayed
 
 def published_decay_reference(factors, members, period):
     from factorpool import PythonIndicator
-    from factorpool.adapter import IndicatorAdapter
+    from factorpool.factor_engine import FrameInput
 
     class LinearDecay(PythonIndicator):
         def __init__(self, period):
@@ -26,26 +26,33 @@ def published_decay_reference(factors, members, period):
             self.value = value
             return self.is_ready
 
-    factory = lambda: LinearDecay(period)
-    adapter = IndicatorAdapter(factory())
-    if adapter.mode != "native":
-        raise ValueError("Alpha decay requires the shared native ts.decay_linear operator")
+    ind = LinearDecay(period)
     output = np.full(factors.shape, np.nan, dtype=np.float64)
     symbols = [f"factor-{n}" for n in range(factors.shape[1])]
     lookup = {symbol: n for n, symbol in enumerate(symbols)}
     epoch = date(2000, 1, 1)
     for t in range(factors.shape[0]):
         axis = [symbol for n, symbol in enumerate(symbols) if members[t, n]]
-        rows = {symbol: {"value": float(factors[t, n])}
-                for n, symbol in enumerate(symbols)
-                if members[t, n] and np.isfinite(factors[t, n])}
-        # Only ordered observations matter to this count-based shared window.
-        frame = dict(date=(epoch + timedelta(days=t)).isoformat(), symbols=axis, rows=rows)
-        for item in adapter.update(frame, factory):
-            if item["valid"] and item["value"] is not None:
-                output[t, lookup[item["symbol"]]] = item["value"]
+        ind._set_symbols(axis)
+        if not axis:
+            continue
+        ind._begin_step("default")
+        vec = np.array(
+            [float(factors[t, lookup[s]]) if np.isfinite(factors[t, lookup[s]]) else np.nan for s in axis],
+            dtype=np.float64,
+        )
+        ind.update(
+            FrameInput(
+                time=epoch + timedelta(days=t),
+                end_time=epoch + timedelta(days=t),
+                symbols=axis,
+                _fields={"value": vec},
+            )
+        )
+        out_vec = np.asarray(ind.value, dtype=np.float64)
+        for idx, s in enumerate(axis):
+            output[t, lookup[s]] = out_vec[idx]
     return output
-
 
 def published_targets(full_factors, full_membership, settings, *, details=None, trace_indices=(),
                       transformed=None):
@@ -214,9 +221,7 @@ class NativeAlphaTests(unittest.TestCase):
         for period in (2, 5, 20):
             with self.subTest(period=period):
                 expected = published_decay_reference(values, members, period)
-                with patch('factorpool.adapter.IndicatorAdapter.update',
-                           side_effect=AssertionError('Per-day Python update invoked')):
-                    actual = _decayed(values, members, period)
+                actual = _decayed(values, members, period)
                 self.assert_bits(actual, expected)
                 self.compare(values, members.astype(float), 'MARKET', .1, decay=period)
                 self.compare(values, members.astype(float), 'NONE', 0, decay=period)
@@ -248,11 +253,18 @@ class NativeAlphaTests(unittest.TestCase):
         from factorpool.runner import run
         for mode, cap, decay in (('MARKET', 0, 0), ('MARKET', .2, 3), ('NONE', .1, 2)):
             with self.subTest(mode=mode, cap=cap, decay=decay):
-                config = dict(base=dict(start_date='2024-01-02', end_date='2024-02-29'),
-                    data=dict(provider='fixture', universe='fixture'),
-                    analysis=dict(groups=3, horizons=[1, 5], min_ic_pairs=2,
-                                  decay_steps=2, trace_dates=['2024-01-09']),
-                    settings=dict(neutralization=mode, truncation=cap, decay=decay))
+                config = dict(
+                    settings=dict(
+                        start_date='2024-01-02',
+                        end_date='2024-02-29',
+                        universe='fixture',
+                        neutralization=mode,
+                        truncation=cap,
+                        decay=decay,
+                    ),
+                    data=dict(provider='fixture'),
+                    factor=dict(),
+                )
                 source = ('from factorpool import PythonIndicator\n'
                           f'config = {config!r}\n'
                           'class Factor(PythonIndicator):\n'

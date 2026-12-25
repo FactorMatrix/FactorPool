@@ -305,10 +305,10 @@ class NativeBacktestEngineTests(unittest.TestCase):
         # bar_ret[0] = bar 1 return (0.5*0.10 = 0.05); bar_ret[1] = bar 2 return (0.5*0.20 = 0.10)
         self.assertAlmostEqual(bar_ret[0], 0.05, places=14)
         self.assertAlmostEqual(bar_ret[1], 0.10, places=14)
-        # Drifted weights at bar 1 close: [0.5*1.10, 0.5*1.00] = [0.55, 0.50]; target [0.5, 0.5] -> turnover = 0.05
-        expected_raw_drifted_to = abs(0.5 - 0.5 * 1.10) + abs(0.5 - 0.5 * 1.00)
+        # NAV-normalized drifted weights at bar 1 close: [55/105, 50/105]; target [0.5, 0.5] -> turnover = 5/105
+        expected_nav_drifted_to = abs(0.5 - (0.5 * 1.10) / 1.05) + abs(0.5 - (0.5 * 1.00) / 1.05)
         self.assertAlmostEqual(bar_to[0], 1.0, places=14)
-        self.assertAlmostEqual(bar_to[1], expected_raw_drifted_to, places=14)
+        self.assertAlmostEqual(bar_to[1], expected_nav_drifted_to, places=14)
 
     # 15. Dynamic universe (listings & delistings via valid_mask)
     def test_15_dynamic_universe_listing_and_delisting(self):
@@ -323,7 +323,11 @@ class NativeBacktestEngineTests(unittest.TestCase):
         factors = np.tile(np.array([[2.0, 1.0, -1.0, -2.0]]), (n_t, 1))
         mkt = prepare_market(returns, valid, np.arange(n_t, dtype=np.int64))
         res = simulate(mkt, factors, config={"delay": 0, "decay": 0, "neutralization": "MARKET"})
-        self.assertTrue(np.all(np.isfinite(res["series"]["daily_returns"])))
+        daily_ret = np.asarray(res["series"]["daily_returns"], dtype=np.float64)
+        # Formal missing-return rule: stock 3 is held at bar 4 and delisted with NaN return at bar 5
+        # -> bar 5 MUST NOT silently zero-fill the missing return; other bars remain finite.
+        self.assertTrue(np.isnan(daily_ret[4]))
+        self.assertTrue(np.all(np.isfinite(np.delete(daily_ret, 4))))
         self.assertEqual(res["series"]["long_count"][1] + res["series"]["short_count"][1], 3)
         self.assertEqual(res["series"]["long_count"][4] + res["series"]["short_count"][4], 4)
         self.assertEqual(res["series"]["long_count"][6] + res["series"]["short_count"][6], 3)
