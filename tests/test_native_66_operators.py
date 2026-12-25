@@ -189,7 +189,8 @@ class Native66OperatorsTests(unittest.TestCase):
         # On last step, corr(x, 2*x + small noise) should be strongly positive
         self.assertTrue((c_val > 0.85).all())
         stats = ind.native_stats
-        self.assertGreater(stats["brain_temporal_calls"], 100)
+        self.assertGreater(stats["brain_temporal_calls"] + stats["fast_rolling_calls"], 100)
+        self.assertGreater(stats["fast_rolling_calls"], 50)
         self.assertGreater(stats["brain_cross_calls"], 80)
         self.assertGreater(stats["fast_cs_calls"], 20)
         self.assertGreater(stats["elem_calls"], 200)

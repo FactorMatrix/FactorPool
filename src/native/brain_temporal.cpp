@@ -40,19 +40,44 @@ double brain_distribution_quantile(double p, const std::string& driver) {
     if (driver != "gaussian" && driver != "cauchy") throw std::invalid_argument("quantile driver must be gaussian, uniform or cauchy");
     if (p == 0 || p == 1) return missing;
     if (driver == "cauchy") return std::tan(std::numbers::pi * (p - .5));
-    // Invert the standard normal CDF by monotonic bisection. erfc retains
-    // tail precision, and the bounded work does not require another dependency.
-    if (p == .5) return 0;
-    const bool negative = p < .5;
-    const double tail = negative ? p : 1 - p;
-    double lower = 0, upper = 40;
-    for (int i = 0; i != 90; ++i) {
-        const double mid = (lower + upper) / 2;
-        if (mid == lower || mid == upper) break;
-        if (.5 * std::erfc(mid / std::numbers::sqrt2) > tail) lower = mid;
-        else upper = mid;
+    if (p == .5) return 0.0;
+    // Peter Acklam's rational approximation for inverse standard normal CDF,
+    // followed by 1 Halley refinement step for full IEEE-754 double precision (~1e-15).
+    static constexpr double a1 = -3.969683028665376e+01, a2 =  2.209460984245205e+02,
+                            a3 = -2.759285104469687e+02, a4 =  1.383577518672690e+02,
+                            a5 = -3.066479806614716e+01, a6 =  2.506628277459239e+00;
+    static constexpr double b1 = -5.447609879822406e+01, b2 =  1.615858368580409e+02,
+                            b3 = -1.556989798598866e+02, b4 =  6.680131188771972e+01,
+                            b5 = -1.328068155288572e+01;
+    static constexpr double c1 = -7.784894002430293e-03, c2 = -3.223964580411365e-01,
+                            c3 = -2.400758277161838e+00, c4 = -2.549732539343734e+00,
+                            c5 =  4.374664141464968e+00, c6 =  2.938163982698783e+00;
+    static constexpr double d1 =  7.784695709041462e-03, d2 =  3.224671290700398e-01,
+                            d3 =  2.445134137142996e+00, d4 =  3.754408661907416e+00;
+    static constexpr double p_low = 0.02425;
+    static constexpr double p_high = 1.0 - p_low;
+    double x;
+    if (p < p_low) {
+        const double q = std::sqrt(-2.0 * std::log(p));
+        x = (((((c1 * q + c2) * q + c3) * q + c4) * q + c5) * q + c6) /
+            ((((d1 * q + d2) * q + d3) * q + d4) * q + 1.0);
+    } else if (p <= p_high) {
+        const double q = p - 0.5;
+        const double r = q * q;
+        x = (((((a1 * r + a2) * r + a3) * r + a4) * r + a5) * r + a6) * q /
+            (((((b1 * r + b2) * r + b3) * r + b4) * r + b5) * r + 1.0);
+    } else {
+        const double q = std::sqrt(-2.0 * std::log(1.0 - p));
+        x = -(((((c1 * q + c2) * q + c3) * q + c4) * q + c5) * q + c6) /
+             ((((d1 * q + d2) * q + d3) * q + d4) * q + 1.0);
     }
-    return (negative ? -1 : 1) * ((lower + upper) / 2);
+    // One Halley refinement step using erfc for full double precision
+    static constexpr double inv_sqrt2 = 0.70710678118654752440;
+    static constexpr double sqrt_2pi = 2.50662827463100050242;
+    const double err = 0.5 * std::erfc(-x * inv_sqrt2) - p;
+    const double u = err * sqrt_2pi * std::exp(0.5 * x * x);
+    x -= u / (1.0 + 0.5 * x * u);
+    return x;
 }
 
 BrainTemporal::BrainTemporal(BrainTemporalSpec spec): spec_(std::move(spec)) {

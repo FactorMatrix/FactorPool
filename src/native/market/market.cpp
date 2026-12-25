@@ -1,5 +1,6 @@
 #include "market.hpp"
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstring>
 #include <limits>
@@ -117,60 +118,105 @@ AdjustmentResult derive_adjustment(std::span<const std::int64_t> dates,
   out.factor.assign(cells, missing); out.q.assign(cells, missing);
   out.segment.assign(cells, -1); out.known.assign(cells, 0);
   out.state = initial_state(out.columns, previous_state);
+  auto& state = out.state;
+  const std::size_t cols = out.columns;
+  const std::size_t row_bytes = cols * sizeof(double);
+  std::size_t last_computed_row = std::numeric_limits<std::size_t>::max();
+  auto row_matches_prev = [&](std::size_t row) -> bool {
+    const std::array<const MatrixView*, 6> fields = {
+        &in.close, &in.previous, &in.volume, &in.turnover, &in.member, &in.suspended};
+    if (last_computed_row != std::numeric_limits<std::size_t>::max()) {
+      for (const auto* f : fields) {
+        if (row_bytes && std::memcmp(f->values.data() + row * cols,
+                                     f->values.data() + last_computed_row * cols, row_bytes))
+          return false;
+      }
+      return true;
+    }
+    if (state.last_input.size() != cols * 6) return false;
+    for (std::size_t k = 0; k < 6; ++k) {
+      if (row_bytes && std::memcmp(fields[k]->values.data() + row * cols,
+                                   state.last_input.data() + k * cols, row_bytes))
+        return false;
+    }
+    return true;
+  };
+
   for (std::size_t row = 0; row < out.rows; ++row) {
-    auto raw = input_row(in, row);
-    auto& state = out.state;
-    const auto offset = row * out.columns;
+    const auto offset = row * cols;
     if (state.last_date && dates[row] < *state.last_date)
       throw std::invalid_argument("Adjustment dates must be chronological");
     if (state.last_date && dates[row] == *state.last_date) {
-      if (raw.size() != state.last_input.size() ||
-          (!raw.empty() && std::memcmp(raw.data(), state.last_input.data(), raw.size() * sizeof(double))))
+      if (!row_matches_prev(row))
         throw std::invalid_argument("Same-date market revision requires a new derived version and replay");
-      std::copy(state.last_factor.begin(), state.last_factor.end(), out.factor.begin() + offset);
-      std::copy(state.last_q.begin(), state.last_q.end(), out.q.begin() + offset);
-      std::copy(state.last_segment.begin(), state.last_segment.end(), out.segment.begin() + offset);
-      std::copy(state.last_known.begin(), state.last_known.end(), out.known.begin() + offset);
+      if (last_computed_row != std::numeric_limits<std::size_t>::max()) {
+        const auto prev_off = last_computed_row * cols;
+        std::copy(out.factor.begin() + prev_off, out.factor.begin() + prev_off + cols, out.factor.begin() + offset);
+        std::copy(out.q.begin() + prev_off, out.q.begin() + prev_off + cols, out.q.begin() + offset);
+        std::copy(out.segment.begin() + prev_off, out.segment.begin() + prev_off + cols, out.segment.begin() + offset);
+        std::copy(out.known.begin() + prev_off, out.known.begin() + prev_off + cols, out.known.begin() + offset);
+      } else {
+        std::copy(state.last_factor.begin(), state.last_factor.end(), out.factor.begin() + offset);
+        std::copy(state.last_q.begin(), state.last_q.end(), out.q.begin() + offset);
+        std::copy(state.last_segment.begin(), state.last_segment.end(), out.segment.begin() + offset);
+        std::copy(state.last_known.begin(), state.last_known.end(), out.known.begin() + offset);
+      }
       continue;
     }
-    for (std::size_t n = 0; n < out.columns; ++n) {
-      const auto cell = offset + n;
-      const auto close = in.close(row, n), previous = in.previous(row, n),
-                 volume = in.volume(row, n), amount = in.turnover(row, n),
-                 member = in.member(row, n), suspended = in.suspended(row, n);
+    const double* __restrict__ p_close = in.close.values.data() + offset;
+    const double* __restrict__ p_prev = in.previous.values.data() + offset;
+    const double* __restrict__ p_vol = in.volume.values.data() + offset;
+    const double* __restrict__ p_amt = in.turnover.values.data() + offset;
+    const double* __restrict__ p_mem = in.member.values.data() + offset;
+    const double* __restrict__ p_susp = in.suspended.values.data() + offset;
+    double* __restrict__ o_fac = out.factor.data() + offset;
+    double* __restrict__ o_q = out.q.data() + offset;
+    std::int64_t* __restrict__ o_seg = out.segment.data() + offset;
+    std::uint8_t* __restrict__ o_known = out.known.data() + offset;
+    double* __restrict__ s_close = state.last_actual_close.data();
+    double* __restrict__ s_cum = state.cumulative.data();
+    std::int64_t* __restrict__ s_seg = state.segment.data();
+
+    for (std::size_t n = 0; n < cols; ++n) {
+      const double close = p_close[n], previous = p_prev[n],
+                   volume = p_vol[n], amount = p_amt[n],
+                   member = p_mem[n], suspended = p_susp[n];
       const bool no_trade = std::isfinite(volume) && volume == 0 && positive(member) &&
           ((std::isfinite(amount) && amount == 0) || (positive(suspended) && std::isnan(amount)));
       if (no_trade) {
-        // Filled reference quotes are not actual closes. Publish no new Q
-        // observation, but retain the last actual anchor for one resume bridge.
         continue;
       }
       const bool amount_consistent = std::isnan(amount) || positive(amount);
       if (!positive(volume) || !std::isfinite(close) || close < 0 || !amount_consistent) {
-        state.last_actual_close[n] = state.cumulative[n] = missing;
+        s_close[n] = s_cum[n] = missing;
         continue;
       }
-      const bool anchor = positive(state.last_actual_close[n]) && positive(state.cumulative[n]);
-      const double factor = anchor && positive(previous) ? previous / state.last_actual_close[n] : missing;
-      const double cumulative = positive(factor) ? state.cumulative[n] * factor : missing;
+      const bool anchor = positive(s_close[n]) && positive(s_cum[n]);
+      const double factor = anchor && positive(previous) ? previous / s_close[n] : missing;
+      const double cumulative = positive(factor) ? s_cum[n] * factor : missing;
       if (positive(factor) && positive(cumulative)) {
-        out.factor[cell] = factor; out.q[cell] = cumulative;
-        out.segment[cell] = state.segment[n]; out.known[cell] = 1;
-        state.cumulative[n] = cumulative;
+        o_fac[n] = factor; o_q[n] = cumulative;
+        o_seg[n] = s_seg[n]; o_known[n] = 1;
+        s_cum[n] = cumulative;
       } else {
-        if (state.segment[n] == std::numeric_limits<std::int64_t>::max())
+        if (s_seg[n] == std::numeric_limits<std::int64_t>::max())
           throw std::invalid_argument("Adjustment segment counter overflow");
-        ++state.segment[n];
-        state.cumulative[n] = 1;
-        out.q[cell] = 1; out.segment[cell] = state.segment[n];
+        ++s_seg[n];
+        s_cum[n] = 1;
+        o_q[n] = 1; o_seg[n] = s_seg[n];
       }
-      state.last_actual_close[n] = close;
+      s_close[n] = close;
     }
-    state.last_date = dates[row]; state.last_input = std::move(raw);
-    state.last_factor.assign(out.factor.begin() + offset, out.factor.begin() + offset + out.columns);
-    state.last_q.assign(out.q.begin() + offset, out.q.begin() + offset + out.columns);
-    state.last_segment.assign(out.segment.begin() + offset, out.segment.begin() + offset + out.columns);
-    state.last_known.assign(out.known.begin() + offset, out.known.begin() + offset + out.columns);
+    state.last_date = dates[row];
+    last_computed_row = row;
+  }
+  if (last_computed_row != std::numeric_limits<std::size_t>::max()) {
+    const auto offset = last_computed_row * cols;
+    state.last_input = input_row(in, last_computed_row);
+    state.last_factor.assign(out.factor.begin() + offset, out.factor.begin() + offset + cols);
+    state.last_q.assign(out.q.begin() + offset, out.q.begin() + offset + cols);
+    state.last_segment.assign(out.segment.begin() + offset, out.segment.begin() + offset + cols);
+    state.last_known.assign(out.known.begin() + offset, out.known.begin() + offset + cols);
   }
   return out;
 }

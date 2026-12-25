@@ -54,6 +54,7 @@ def build(verbose: bool = True) -> Path:
     cmd = [
         cxx,
         "-O3",
+        "-fno-math-errno",
         "-std=c++20",
         "-shared",
         "-fPIC",
@@ -75,6 +76,7 @@ def build(verbose: bool = True) -> Path:
     market_cmd = [
         cxx,
         "-O3",
+        "-fno-math-errno",
         "-std=c++20",
         "-shared",
         "-fPIC",
