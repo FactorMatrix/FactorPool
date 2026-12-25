@@ -90,35 +90,6 @@ class PanelCarryState:
     signal_mask: np.ndarray
 
 
-def _aggregate_block(block: np.ndarray, rule: str) -> np.ndarray:
-    """Aggregate a (L, N) float64 block along axis 0 according to `rule`."""
-    n_s = block.shape[1]
-    if block.shape[0] == 1:
-        return block[0].copy()
-    out = np.full(n_s, np.nan, dtype=np.float64)
-    finite = np.isfinite(block)
-    has_any = finite.any(axis=0)
-    if not has_any.any():
-        return out
-    cols = np.flatnonzero(has_any)
-    if rule == "last":
-        rev_idx = np.argmax(finite[::-1, has_any], axis=0)
-        row_idx = (block.shape[0] - 1) - rev_idx
-        out[cols] = block[row_idx, cols]
-    elif rule == "first":
-        row_idx = np.argmax(finite[:, has_any], axis=0)
-        out[cols] = block[row_idx, cols]
-    elif rule == "max":
-        out[cols] = np.nanmax(block[:, has_any], axis=0)
-    elif rule == "min":
-        out[cols] = np.nanmin(block[:, has_any], axis=0)
-    elif rule == "sum":
-        out[cols] = np.nansum(block[:, has_any], axis=0)
-    elif rule == "mean":
-        out[cols] = np.nanmean(block[:, has_any], axis=0)
-    return out
-
-
 class BaseConsolidator:
     """Extensible LEAN-style consolidator base class.
 
@@ -432,27 +403,35 @@ class BaseConsolidator:
             if first_e == first_s and first_start_ts > expected_start + pd.Timedelta(minutes=1):
                 groups.pop(0)
 
+        from ..backtest import consolidate_blocks
+
         n_c = len(groups)
         out_ts = np.empty(n_c, dtype="datetime64[ns]")
         out_dates: list[str] = []
         out_signal = np.zeros(n_c, dtype=bool)
         out_valid = np.zeros((n_c, n_s), dtype=bool)
         source_end_indices = np.empty(n_c, dtype=np.int64)
-        out_fields: dict[str, np.ndarray] = {
-            alias: np.full((n_c, n_s), np.nan, dtype=np.float64)
-            for alias in fields
-        }
 
-        for c_idx, (s_i, e_i, _, _) in enumerate(groups):
-            out_ts[c_idx] = timestamps[e_i]
-            out_dates.append(dates[e_i])
-            out_signal[c_idx] = bool(signal_mask[e_i])
-            # Index relative to current panel (may be -1 if finalized solely from carry before first bar of new chunk)
-            source_end_indices[c_idx] = e_i - carry_len
-            sl = slice(s_i, e_i + 1)
-            out_valid[c_idx] = np.any(valid_mask[sl], axis=0)
-            for alias, arr in fields.items():
-                out_fields[alias][c_idx] = _aggregate_block(arr[sl], self._rule_for(alias))
+        if n_c == 0:
+            out_fields: dict[str, np.ndarray] = {
+                alias: np.empty((0, n_s), dtype=np.float64) for alias in fields
+            }
+        else:
+            starts_arr = np.empty(n_c, dtype=np.int64)
+            ends_arr = np.empty(n_c, dtype=np.int64)
+            for c_idx, (s_i, e_i, _, _) in enumerate(groups):
+                starts_arr[c_idx] = s_i
+                ends_arr[c_idx] = e_i + 1
+                out_ts[c_idx] = timestamps[e_i]
+                out_dates.append(dates[e_i])
+                out_signal[c_idx] = bool(signal_mask[e_i])
+                # Index relative to current panel (may be -1 if finalized solely from carry before first bar of new chunk)
+                source_end_indices[c_idx] = e_i - carry_len
+                out_valid[c_idx] = np.any(valid_mask[s_i : e_i + 1], axis=0)
+            out_fields = {
+                alias: consolidate_blocks(arr, starts_arr, ends_arr, self._rule_for(alias))
+                for alias, arr in fields.items()
+            }
 
         consolidated_panel = FactorPanel(
             timestamps=out_ts,

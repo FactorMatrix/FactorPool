@@ -231,6 +231,19 @@ def aggregate_returns(
     return np.asarray(_native.sim_aggregate_returns(r, starts, ends), dtype=np.float64)
 
 
+def consolidate_blocks(
+    data: np.ndarray,
+    interval_starts: np.ndarray | Sequence[int],
+    interval_ends: np.ndarray | Sequence[int],
+    rule: str = "last",
+) -> np.ndarray:
+    """Consolidate 2D (T, N) panel field blocks into (K, N) bars in parallel C++20."""
+    mat = _as_f64_2d(data, "data")
+    starts = _as_i64_1d(interval_starts, "interval_starts")
+    ends = _as_i64_1d(interval_ends, "interval_ends")
+    return np.asarray(_native.sim_consolidate_blocks(mat, starts, ends, str(rule)), dtype=np.float64)
+
+
 def compute_adjustment(
     dates: np.ndarray | Sequence[int],
     close: np.ndarray,
@@ -419,6 +432,7 @@ __all__ = [
     "build_trading_day_ids",
     "compute_adjustment",
     "compute_returns",
+    "consolidate_blocks",
     "prepare_market",
     "simulate",
     "simulate_batch",

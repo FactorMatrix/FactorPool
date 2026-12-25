@@ -1535,6 +1535,145 @@ PyObject* sim_aggregate_returns(PyObject*, PyObject* args) {
   }
 }
 
+
+// ---------------------------------------------------------------------------
+// 2a. C++20 Parallel Panel Block Consolidation (OHLCV / Custom Rules)
+// ---------------------------------------------------------------------------
+
+PyObject* sim_consolidate_blocks(PyObject*, PyObject* args) {
+  try {
+    PyObject *data_obj = nullptr, *starts_obj = nullptr, *ends_obj = nullptr;
+    const char* rule_cstr = nullptr;
+    if (!PyArg_ParseTuple(
+            args, "OOOs:sim_consolidate_blocks",
+            &data_obj, &starts_obj, &ends_obj, &rule_cstr)) {
+      return nullptr;
+    }
+    const Float2DView mat(data_obj, "data");
+    const Int64_1DView starts(starts_obj, "starts");
+    const Int64_1DView ends(ends_obj, "ends");
+    if (starts.size != ends.size) {
+      throw std::invalid_argument("starts and ends must have same length");
+    }
+
+    enum class Rule { First, Last, Max, Min, Sum, Mean };
+    const std::string rule_str(rule_cstr ? rule_cstr : "");
+    Rule rule = Rule::Last;
+    if (rule_str == "first") rule = Rule::First;
+    else if (rule_str == "last") rule = Rule::Last;
+    else if (rule_str == "max") rule = Rule::Max;
+    else if (rule_str == "min") rule = Rule::Min;
+    else if (rule_str == "sum") rule = Rule::Sum;
+    else if (rule_str == "mean") rule = Rule::Mean;
+    else {
+      throw std::invalid_argument("Unsupported consolidation rule: " + rule_str);
+    }
+
+    const std::size_t K = starts.size;
+    const std::size_t N = mat.cols;
+    Owned bytes{PyBytes_FromStringAndSize(nullptr, static_cast<Py_ssize_t>(K * N * sizeof(double)))};
+    if (!bytes.p) throw std::bad_alloc();
+    double* out = reinterpret_cast<double*>(PyBytes_AS_STRING(bytes.p));
+
+    PyThreadState* thread = PyEval_SaveThread();
+    try {
+      parallel_for(K, N, [&](std::size_t k) {
+        double* dst = out + k * N;
+        for (std::size_t n = 0; n < N; ++n) dst[n] = kNaN;
+        const std::int64_t s = starts.data[k];
+        const std::int64_t e = ends.data[k];
+        if (s < 0 || e <= s || static_cast<std::size_t>(e) > mat.rows) return;
+        const std::size_t s_u = static_cast<std::size_t>(s);
+        const std::size_t e_u = static_cast<std::size_t>(e);
+        if (e_u - s_u == 1) {
+          const double* src = mat.data + s_u * N;
+          for (std::size_t n = 0; n < N; ++n) dst[n] = src[n];
+          return;
+        }
+        switch (rule) {
+          case Rule::First: {
+            for (std::size_t t = s_u; t < e_u; ++t) {
+              const double* row = mat.data + t * N;
+              for (std::size_t n = 0; n < N; ++n) {
+                if (std::isnan(dst[n]) && std::isfinite(row[n])) dst[n] = row[n];
+              }
+            }
+            break;
+          }
+          case Rule::Last: {
+            for (std::size_t t = e_u; t-- > s_u;) {
+              const double* row = mat.data + t * N;
+              for (std::size_t n = 0; n < N; ++n) {
+                if (std::isnan(dst[n]) && std::isfinite(row[n])) dst[n] = row[n];
+              }
+            }
+            break;
+          }
+          case Rule::Max: {
+            for (std::size_t t = s_u; t < e_u; ++t) {
+              const double* row = mat.data + t * N;
+              for (std::size_t n = 0; n < N; ++n) {
+                const double v = row[n];
+                if (std::isfinite(v) && (std::isnan(dst[n]) || v > dst[n])) dst[n] = v;
+              }
+            }
+            break;
+          }
+          case Rule::Min: {
+            for (std::size_t t = s_u; t < e_u; ++t) {
+              const double* row = mat.data + t * N;
+              for (std::size_t n = 0; n < N; ++n) {
+                const double v = row[n];
+                if (std::isfinite(v) && (std::isnan(dst[n]) || v < dst[n])) dst[n] = v;
+              }
+            }
+            break;
+          }
+          case Rule::Sum: {
+            for (std::size_t t = s_u; t < e_u; ++t) {
+              const double* row = mat.data + t * N;
+              for (std::size_t n = 0; n < N; ++n) {
+                const double v = row[n];
+                if (std::isfinite(v)) {
+                  dst[n] = std::isnan(dst[n]) ? v : (dst[n] + v);
+                }
+              }
+            }
+            break;
+          }
+          case Rule::Mean: {
+            std::vector<std::size_t> cnt(N, 0);
+            for (std::size_t t = s_u; t < e_u; ++t) {
+              const double* row = mat.data + t * N;
+              for (std::size_t n = 0; n < N; ++n) {
+                const double v = row[n];
+                if (std::isfinite(v)) {
+                  dst[n] = std::isnan(dst[n]) ? v : (dst[n] + v);
+                  ++cnt[n];
+                }
+              }
+            }
+            for (std::size_t n = 0; n < N; ++n) {
+              if (cnt[n] > 0) dst[n] /= static_cast<double>(cnt[n]);
+            }
+            break;
+          }
+        }
+      });
+    } catch (...) {
+      PyEval_RestoreThread(thread);
+      throw;
+    }
+    PyEval_RestoreThread(thread);
+    return matrix_array(bytes.p, K, N);
+  } catch (const std::bad_alloc&) {
+    return PyErr_NoMemory();
+  } catch (const std::exception& e) {
+    if (!PyErr_Occurred()) PyErr_SetString(PyExc_ValueError, e.what());
+    return nullptr;
+  }
+}
+
 // ---------------------------------------------------------------------------
 // 2b. Unified C++20 Dynamic Forward Adjustment (reuses factorpool::market)
 // ---------------------------------------------------------------------------

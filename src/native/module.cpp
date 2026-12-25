@@ -69,6 +69,8 @@ static PyMethodDef methods[] = {
      "Compute unified daily/intraday returns in C++20 enforcing close/prev_close - 1 and volume-zero-v1 no-trade semantics."},
     {"sim_aggregate_returns", sim_aggregate_returns, METH_VARARGS,
      "Compound base-frequency returns into custom aggregated intervals via prod(1 + R_base) - 1 in C++20."},
+    {"sim_consolidate_blocks", sim_consolidate_blocks, METH_VARARGS,
+     "Consolidate 2D (T, N) panel field blocks into (K, N) aggregated bars in parallel C++20."},
     {"sim_compute_adjustment", kw_fn(sim_compute_adjustment), METH_VARARGS | METH_KEYWORDS,
      "Compute unified daily dynamic forward adjustment factors, cumulative Q, comparable segments, and streaming state in C++20."},
     {"sim_adjust_window", kw_fn(sim_adjust_window), METH_VARARGS | METH_KEYWORDS,
