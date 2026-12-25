@@ -1,17 +1,19 @@
 """Thin Python orchestration facade over the unified C++20 backtest kernel.
 
 All numerical backtest calculations (returns, custom interval return compounding,
-signal delay scheduling, BrainTemporal linear decay on actual publication sequence,
-neutralization, pasteurization, non-renormalizing truncation, holding drift,
-drifted turnover, Pearson/Spearman IC, quantile groups, and compound NAV metrics)
-execute inside ``factorpool._factorpool_native`` (C++20).
+dynamic forward adjustment, signal delay scheduling, BrainTemporal linear decay on
+actual publication sequence, neutralization, pasteurization, non-renormalizing
+truncation, NAV-normalized holding drift & drifted turnover, Pearson/Spearman IC,
+multi-horizon IC, quantile groups, and compound NAV metrics) execute inside
+``factorpool._factorpool_native`` (C++20).
 
 Python in this module is strictly limited to input validation, contiguous array
-preparation, trading-day ID extraction, and delegating to the native kernel.
+preparation, formal trading-day ID extraction, and delegating to the native kernel.
 """
 
 from __future__ import annotations
 
+from bisect import bisect_right
 from dataclasses import dataclass
 from typing import Any, Sequence
 
@@ -23,7 +25,7 @@ from . import _factorpool_native as _native
 
 @dataclass(frozen=True)
 class PreparedMarket:
-    """Read-only shared C++ market handle reusable across factors and sweeps."""
+    """Zero-copy read-only shared C++ market handle reusable across factors and sweeps."""
 
     capsule: Any
     n_times: int
@@ -60,29 +62,50 @@ def _as_i64_1d(arr: Any, name: str) -> np.ndarray:
     return out
 
 
+def _as_i64_2d(arr: Any, name: str) -> np.ndarray:
+    out = np.ascontiguousarray(arr, dtype=np.int64)
+    if out.ndim != 2:
+        raise ValueError(f"{name} must be a 2D array (T, N)")
+    return out
+
+
 def build_trading_day_ids(
     timestamps: Sequence[Any] | np.ndarray | None = None,
     dates: Sequence[str] | None = None,
     *,
     trading_day_id: np.ndarray | Sequence[int] | None = None,
     night_session_start_hour: int | None = None,
+    night_session_end_hour: int | None = None,
+    trading_calendar: Sequence[str] | None = None,
 ) -> tuple[np.ndarray, tuple[str, ...]]:
     """Map bar timestamps/dates to contiguous integer trading-day IDs (YYYYMMDD).
 
-    Supports explicit ``trading_day_id`` (preferred for exchange-provided trading days
-    including futures night sessions), ISO ``dates`` strings, or ``timestamps`` with
-    optional ``night_session_start_hour`` (e.g. 20 -> bars >= 20:00 roll to next
-    business day, rolling Friday night to Monday).
+    Precedence:
+    1. Explicit ``trading_day_id`` (canonical exchange trading day, e.g. futures night session).
+    2. Explicit ISO ``dates`` when no night-session roll is requested.
+    3. ``timestamps`` with optional formal ``trading_calendar`` + night-session roll:
+       - If ``trading_calendar`` (sorted YYYY-MM-DD exchange trading days) is provided,
+         night-session bars (>= ``night_session_start_hour``) roll to the next actual
+         trading day in ``trading_calendar`` (correctly handling holidays & weekends),
+         and post-midnight bars (<= ``night_session_end_hour``, e.g. 00:00..02:30) roll
+         to the first trading day >= that calendar date.
+       - Without ``trading_calendar``, falls back to weekday roll when
+         ``night_session_start_hour`` is explicitly specified.
     """
     if trading_day_id is not None:
         ids = _as_i64_1d(trading_day_id, "trading_day_id")
         if dates is not None and len(dates) == len(ids):
             labels = tuple(str(d) for d in dates)
         else:
-            labels = tuple(str(int(v)) for v in ids)
+            labels = tuple(
+                f"{int(v) // 10000:04d}-{(int(v) // 100) % 100:02d}-{int(v) % 100:02d}"
+                if int(v) >= 19000101
+                else str(int(v))
+                for v in ids
+            )
         return ids, labels
 
-    if dates is not None and night_session_start_hour is None:
+    if dates is not None and night_session_start_hour is None and trading_calendar is None:
         dt = pd.to_datetime(list(dates))
         ids = (dt.year * 10000 + dt.month * 100 + dt.day).to_numpy(dtype=np.int64)
         labels = tuple(dt.strftime("%Y-%m-%d").tolist())
@@ -93,15 +116,41 @@ def build_trading_day_ids(
 
     ts = pd.to_datetime(timestamps)
     if night_session_start_hour is not None:
-        hours = ts.hour
-        rolled_dates = ts.normalize()
-        is_night = hours >= int(night_session_start_hour)
-        if np.any(is_night):
-            # Advance night session bars to next weekday (Friday night -> Monday).
-            dow = rolled_dates.dayofweek
-            add_days = np.where(is_night, np.where(dow == 4, 3, np.where(dow == 5, 2, 1)), 0)
-            rolled_dates = rolled_dates + pd.to_timedelta(add_days, unit="D")
-        dt = rolled_dates
+        hours = ts.hour.to_numpy()
+        cal_strs = ts.strftime("%Y-%m-%d").tolist()
+        is_evening = hours >= int(night_session_start_hour)
+        is_post_midnight = (
+            hours < int(night_session_end_hour)
+            if night_session_end_hour is not None
+            else np.zeros(len(hours), dtype=bool)
+        )
+        if trading_calendar:
+            cal_sorted = sorted({str(d)[:10] for d in trading_calendar})
+            mapped_labels: list[str] = []
+            for d_str, ev, pm in zip(cal_strs, is_evening, is_post_midnight):
+                if ev:
+                    idx = bisect_right(cal_sorted, d_str)
+                    mapped_labels.append(cal_sorted[idx] if idx < len(cal_sorted) else d_str)
+                elif pm:
+                    idx = bisect_right(cal_sorted, d_str)
+                    if idx > 0 and cal_sorted[idx - 1] == d_str:
+                        mapped_labels.append(d_str)
+                    else:
+                        mapped_labels.append(cal_sorted[idx] if idx < len(cal_sorted) else d_str)
+                else:
+                    mapped_labels.append(d_str)
+            dt = pd.to_datetime(mapped_labels)
+        else:
+            rolled_dates = ts.normalize()
+            if np.any(is_evening):
+                dow = rolled_dates.dayofweek
+                add_days = np.where(is_evening, np.where(dow == 4, 3, np.where(dow == 5, 2, 1)), 0)
+                rolled_dates = rolled_dates + pd.to_timedelta(add_days, unit="D")
+            if np.any(is_post_midnight):
+                dow = rolled_dates.dayofweek
+                add_days = np.where(is_post_midnight, np.where(dow == 5, 2, np.where(dow == 6, 1, 0)), 0)
+                rolled_dates = rolled_dates + pd.to_timedelta(add_days, unit="D")
+            dt = rolled_dates
     else:
         dt = ts
 
@@ -138,14 +187,16 @@ def compute_returns(
     mode: str = "daily",
     carry_last_close: np.ndarray | None = None,
     carry_last_day_id: np.ndarray | None = None,
+    carry_prev_missing: np.ndarray | None = None,
 ) -> dict[str, Any]:
     """Compute unified daily or intraday returns in C++20.
 
     - Daily mode: strictly enforces ``close[t] / prev_close[t] - 1`` with
       ``volume-zero-v1`` no-trade rule (missing/unknown stays NaN).
     - Intraday mode: first valid bar of each trading day uses daily
-      ``prev_close[t]``; subsequent bars in the same trading day use
-      ``close[t, k] / close[t, k-1] - 1``; carries state cleanly across chunks.
+      ``prev_close[t]``; subsequent contiguous bars in the same trading day use
+      ``close[t, k] / close[t, k-1] - 1``; missing minute gaps stay NaN (never
+      disguised as single-minute returns); carries state cleanly across chunks.
     """
     c = _as_f64_2d(close, "close")
     kwargs: dict[str, Any] = {"mode": str(mode)}
@@ -163,6 +214,8 @@ def compute_returns(
         kwargs["carry_last_close"] = np.ascontiguousarray(carry_last_close, dtype=np.float64)
     if carry_last_day_id is not None:
         kwargs["carry_last_day_id"] = _as_i64_1d(carry_last_day_id, "carry_last_day_id")
+    if carry_prev_missing is not None:
+        kwargs["carry_prev_missing"] = _as_u8_1d(carry_prev_missing, "carry_prev_missing")
     return _native.sim_compute_returns(c, **kwargs)
 
 
@@ -178,6 +231,58 @@ def aggregate_returns(
     return np.asarray(_native.sim_aggregate_returns(r, starts, ends), dtype=np.float64)
 
 
+def compute_adjustment(
+    dates: np.ndarray | Sequence[int],
+    close: np.ndarray,
+    prev_close: np.ndarray,
+    *,
+    volume: np.ndarray | None = None,
+    turnover: np.ndarray | None = None,
+    member: np.ndarray | None = None,
+    suspended: np.ndarray | None = None,
+    state: Any = None,
+) -> dict[str, Any]:
+    """Compute unified C++20 dynamic forward adjustment factors, cumulative Q & segments."""
+    d = _as_i64_1d(dates, "dates")
+    c = _as_f64_2d(close, "close")
+    p = _as_f64_2d(prev_close, "prev_close")
+    kwargs: dict[str, Any] = {}
+    if volume is not None:
+        kwargs["volume"] = _as_f64_2d(volume, "volume")
+    if turnover is not None:
+        kwargs["turnover"] = _as_f64_2d(turnover, "turnover")
+    if member is not None:
+        kwargs["member"] = _as_f64_2d(member, "member")
+    if suspended is not None:
+        kwargs["suspended"] = _as_f64_2d(suspended, "suspended")
+    if state is not None:
+        kwargs["state"] = state
+    return _native.sim_compute_adjustment(d, c, p, **kwargs)
+
+
+def adjust_window(
+    values: np.ndarray,
+    hist_q: np.ndarray,
+    basis_q: np.ndarray,
+    hist_segment: np.ndarray,
+    basis_segment: np.ndarray,
+    *,
+    inverse: bool = False,
+) -> np.ndarray:
+    """Adjust a historical (W, N) price (inverse=False) or volume (inverse=True) window in C++20."""
+    return np.asarray(
+        _native.sim_adjust_window(
+            _as_f64_2d(values, "values"),
+            _as_f64_2d(hist_q, "hist_q"),
+            np.ascontiguousarray(basis_q, dtype=np.float64),
+            _as_i64_2d(hist_segment, "hist_segment"),
+            _as_i64_1d(basis_segment, "basis_segment"),
+            inverse=bool(inverse),
+        ),
+        dtype=np.float64,
+    )
+
+
 def prepare_market(
     returns: np.ndarray,
     valid_mask: np.ndarray | None = None,
@@ -185,7 +290,7 @@ def prepare_market(
     *,
     day_labels: Sequence[str] | None = None,
 ) -> PreparedMarket:
-    """Create a read-only shared C++ SimMarket capsule reusable across factors & sweeps."""
+    """Create a zero-copy read-only shared C++ SimMarket capsule reusable across factors & sweeps."""
     r = _as_f64_2d(returns, "returns")
     n_t, n_s = r.shape
     mask = _as_u8_2d(np.isfinite(r) if valid_mask is None else valid_mask, "valid_mask")
@@ -249,7 +354,6 @@ def simulate_batch(
     configs: Sequence[dict[str, Any] | None] | dict[str, Any] | None = None,
 ) -> list[dict[str, Any]]:
     """Run parallel multi-factor C++20 backtests sharing one PreparedMarket."""
-    count = len(factors_list)
     default_ones = np.ones(market.n_times, dtype=np.uint8)
     items = []
     for i, raw_fac in enumerate(factors_list):
@@ -310,8 +414,10 @@ class SimulationSession:
 __all__ = [
     "PreparedMarket",
     "SimulationSession",
+    "adjust_window",
     "aggregate_returns",
     "build_trading_day_ids",
+    "compute_adjustment",
     "compute_returns",
     "prepare_market",
     "simulate",

@@ -188,9 +188,11 @@ def panel_from_payload(payload, symbols, end_date):
     )
 
 
-def evaluate_via_factor_engine(indicator, panel, all_members, first_signal, rebalance):
+def evaluate_via_factor_engine(
+    indicator, panel, all_members, first_signal, rebalance, *, dynamic_forward_adjust=True
+):
     """Run indicator through the unified C++20 FactorComputeEngine and map publication arrays."""
-    engine = FactorComputeEngine(indicator)
+    engine = FactorComputeEngine(indicator, dynamic_forward_adjust=dynamic_forward_adjust)
     res = engine.execute_panel(panel)
     count, width = all_members.shape
     raw_values = np.asarray(res.values, dtype=np.float64)
@@ -350,8 +352,18 @@ def run(directory, *, factory=None):
                 if n is not None:
                     all_members[t, n] = True
 
+    quotes_pre_adjusted = bool(
+        isinstance(payload.get("quotes"), dict)
+        and isinstance(payload["quotes"].get("adjustment"), dict)
+        and "q" in payload["quotes"]["adjustment"]
+    )
     engine_res, all_factors, factors, valid, ready, reasons = evaluate_via_factor_engine(
-        indicator, panel, all_members, first_signal, rebalance
+        indicator,
+        panel,
+        all_members,
+        first_signal,
+        rebalance,
+        dynamic_forward_adjust=not quotes_pre_adjusted,
     )
     members = np.ascontiguousarray(all_members[first_signal:])
     if len(rebalance) < len(dates):
@@ -546,12 +558,13 @@ def run(directory, *, factory=None):
         "daily factor observations required by configured Alpha decay"
         if simulation_warmup > 0 else "only the history needed at rebalance signals"
     )
+    configured_delay = int(settings.get("delay", 0))
     result["metadata"]["signal_clock"] = dict(
         date_axis="signal session",
         price_basis="same signal session close",
         visibility="only completed input frames through the signal session",
-        delay=1,
-        returns="next trading session onward; no additional input shift",
+        delay=configured_delay,
+        returns="bar-based delay scheduling; default delay=0 uses next bar return R[t+1]",
     )
     for key in ("source_config", "workspace_config", "effective_config", "brain_settings"):
         if key in request:

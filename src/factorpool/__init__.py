@@ -18,12 +18,18 @@ __all__ = [
     "compute_warmup_bars",
     "PreparedMarket",
     "SimulationSession",
+    "adjust_window",
     "aggregate_returns",
     "build_trading_day_ids",
+    "compute_adjustment",
     "compute_returns",
     "prepare_market",
     "simulate",
     "simulate_batch",
+    "run_streaming_simulation",
+    "run_unified_simulation",
+    "simulate_chunks",
+    "simulate_panel",
 ]
 
 
@@ -57,8 +63,10 @@ def __getattr__(name):
     if name in (
         "PreparedMarket",
         "SimulationSession",
+        "adjust_window",
         "aggregate_returns",
         "build_trading_day_ids",
+        "compute_adjustment",
         "compute_returns",
         "prepare_market",
         "simulate",
@@ -66,4 +74,12 @@ def __getattr__(name):
     ):
         from . import backtest
         return getattr(backtest, name)
+    if name in (
+        "run_streaming_simulation",
+        "run_unified_simulation",
+        "simulate_chunks",
+        "simulate_panel",
+    ):
+        from . import multi_freq_engine
+        return getattr(multi_freq_engine, name)
     raise AttributeError(name)
