@@ -1,9 +1,12 @@
 #include "sim_engine.hpp"
+#include "alpha_targets.hpp"
 #include "brain_temporal.hpp"
+#include "market/market.hpp"
 #include "parallel.hpp"
 #include "python_values.hpp"
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <cstdint>
 #include <cstring>
@@ -11,6 +14,7 @@
 #include <limits>
 #include <memory>
 #include <numeric>
+#include <span>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -20,13 +24,15 @@
 namespace {
 using namespace fp;
 namespace ops = factorpool::operators;
+namespace mkt = factorpool::market;
 
 constexpr double kNaN = std::numeric_limits<double>::quiet_NaN();
 constexpr const char* kMarketCapsuleName = "factorpool.SimMarket";
 constexpr const char* kSessionCapsuleName = "factorpool.SimSession";
+constexpr const char* kAdjStateCapsuleName = "factorpool.SimAdjState";
 
 // ---------------------------------------------------------------------------
-// Zero-copy C-contiguous buffer views (float64, uint8/bool, int64/int32)
+// Zero-copy C-contiguous buffer views (float64, uint8/bool, int64)
 // ---------------------------------------------------------------------------
 
 struct Float2DView {
@@ -101,6 +107,13 @@ struct Mask2DView {
 
   Mask2DView() = default;
   explicit Mask2DView(PyObject* obj, const char* name) { bind(obj, name); }
+  Mask2DView(const Mask2DView&) = delete;
+  Mask2DView& operator=(const Mask2DView&) = delete;
+  Mask2DView(Mask2DView&& other) noexcept
+      : view(other.view), acquired(other.acquired), data(other.data), rows(other.rows), cols(other.cols) {
+    other.acquired = false;
+    other.data = nullptr;
+  }
   ~Mask2DView() {
     if (acquired) PyBuffer_Release(&view);
   }
@@ -162,6 +175,13 @@ struct Int64_1DView {
 
   Int64_1DView() = default;
   explicit Int64_1DView(PyObject* obj, const char* name) { bind(obj, name); }
+  Int64_1DView(const Int64_1DView&) = delete;
+  Int64_1DView& operator=(const Int64_1DView&) = delete;
+  Int64_1DView(Int64_1DView&& other) noexcept
+      : view(other.view), acquired(other.acquired), data(other.data), size(other.size) {
+    other.acquired = false;
+    other.data = nullptr;
+  }
   ~Int64_1DView() {
     if (acquired) PyBuffer_Release(&view);
   }
@@ -177,6 +197,35 @@ struct Int64_1DView {
       throw std::invalid_argument(std::string(name) + ": expected C-contiguous 1D int64 array");
     }
     size = static_cast<std::size_t>(view.shape[0]);
+    data = static_cast<const std::int64_t*>(view.buf);
+  }
+};
+
+struct Int64_2DView {
+  Py_buffer view{};
+  bool acquired = false;
+  const std::int64_t* data = nullptr;
+  std::size_t rows = 0;
+  std::size_t cols = 0;
+
+  Int64_2DView() = default;
+  explicit Int64_2DView(PyObject* obj, const char* name) { bind(obj, name); }
+  ~Int64_2DView() {
+    if (acquired) PyBuffer_Release(&view);
+  }
+  void bind(PyObject* obj, const char* name) {
+    if (PyObject_GetBuffer(obj, &view, PyBUF_FULL_RO) < 0)
+      throw std::invalid_argument(std::string(name) + ": expected buffer");
+    acquired = true;
+    const std::string_view fmt = view.format ? view.format : "";
+    if (view.ndim != 2 || !view.shape || view.shape[0] < 0 || view.shape[1] < 0 ||
+        view.itemsize != sizeof(std::int64_t) ||
+        (fmt != "q" && fmt != "l" && fmt != "=q" && fmt != "@q" && fmt != "=l" && fmt != "@l") ||
+        !PyBuffer_IsContiguous(&view, 'C')) {
+      throw std::invalid_argument(std::string(name) + ": expected C-contiguous 2D int64 array");
+    }
+    rows = static_cast<std::size_t>(view.shape[0]);
+    cols = static_cast<std::size_t>(view.shape[1]);
     data = static_cast<const std::int64_t*>(view.buf);
   }
 };
@@ -205,16 +254,44 @@ PyObject* make_numpy_1d_int64(const std::vector<std::int64_t>& vec) {
   return PyObject_CallMethod(arr.p, "copy", nullptr);
 }
 
+PyObject* make_numpy_1d_uint8(const std::vector<std::uint8_t>& vec) {
+  Owned bytes{PyBytes_FromStringAndSize(
+      reinterpret_cast<const char*>(vec.data()),
+      static_cast<Py_ssize_t>(vec.size()))};
+  if (!bytes.p) throw std::bad_alloc();
+  Owned numpy{PyImport_ImportModule("numpy")};
+  if (!numpy.p) throw std::runtime_error("NumPy is required");
+  Owned arr{PyObject_CallMethod(numpy.p, "frombuffer", "Os", bytes.p, "uint8")};
+  if (!arr.p) throw std::runtime_error("Unable to construct 1D uint8 array");
+  return PyObject_CallMethod(arr.p, "copy", nullptr);
+}
+
+PyObject* make_numpy_2d_typed(PyObject* bytes_obj, std::size_t rows, std::size_t cols, const char* dtype) {
+  Owned numpy{PyImport_ImportModule("numpy")};
+  if (!numpy.p) throw std::runtime_error("NumPy is required");
+  Owned flat{PyObject_CallMethod(numpy.p, "frombuffer", "Os", bytes_obj, dtype)};
+  if (!flat.p) throw std::runtime_error("Unable to construct 2D array");
+  Owned reshaped{PyObject_CallMethod(flat.p, "reshape", "nn",
+                                     static_cast<Py_ssize_t>(rows),
+                                     static_cast<Py_ssize_t>(cols))};
+  if (!reshaped.p) throw std::runtime_error("Unable to reshape 2D array");
+  return PyObject_CallMethod(reshaped.p, "copy", nullptr);
+}
+
 // ---------------------------------------------------------------------------
-// Shared Prepared Market (zero-copy owned contiguous buffers)
+// Shared Prepared Market (ZERO-COPY read-only buffer views!)
 // ---------------------------------------------------------------------------
 
 struct SimMarket {
   std::size_t n_times = 0;
   std::size_t n_symbols = 0;
-  std::vector<double> returns;          // (T, N)
-  std::vector<std::uint8_t> valid_mask; // (T, N)
-  std::vector<std::int64_t> day_ids;    // (T,)
+  Float2DView returns_view;
+  Mask2DView valid_mask_view;
+  Int64_1DView day_ids_view;
+
+  const double* returns_data() const { return returns_view.data; }
+  const std::uint8_t* valid_mask_data() const { return valid_mask_view.data; }
+  const std::int64_t* day_ids_data() const { return day_ids_view.data; }
 };
 
 void destroy_market_capsule(PyObject* cap) {
@@ -225,6 +302,10 @@ const SimMarket& unwrap_market(PyObject* obj) {
   auto* ptr = static_cast<SimMarket*>(PyCapsule_GetPointer(obj, kMarketCapsuleName));
   if (!ptr) throw std::invalid_argument("Expected a prepared SimMarket handle from sim_prepare_market");
   return *ptr;
+}
+
+void destroy_adj_state_capsule(PyObject* cap) {
+  delete static_cast<mkt::AdjustmentState*>(PyCapsule_GetPointer(cap, kAdjStateCapsuleName));
 }
 
 // ---------------------------------------------------------------------------
@@ -242,6 +323,7 @@ struct SimConfig {
   int groups = 0;
   bool compute_ic = true;
   bool save_bar_details = false;
+  std::vector<int> horizons{1};
 };
 
 SimConfig parse_config(PyObject* cfg_obj) {
@@ -288,19 +370,27 @@ SimConfig parse_config(PyObject* cfg_obj) {
   if (cfg.decay < 0 || cfg.decay > 512)
     throw std::invalid_argument("decay must be a non-negative integer in 0..512");
 
-  std::string neut = get_str("neutralization", "MARKET");
-  if (neut == "MARKET") cfg.market_neutral = true;
-  else if (neut == "NONE") cfg.market_neutral = false;
-  else throw std::invalid_argument("Unsupported neutralization: " + neut);
+  if (PyDict_GetItemString(cfg_obj, "neutralization")) {
+    std::string neut = get_str("neutralization", "MARKET");
+    if (neut == "MARKET") cfg.market_neutral = true;
+    else if (neut == "NONE") cfg.market_neutral = false;
+    else throw std::invalid_argument("Unsupported neutralization: " + neut);
+  } else if (PyDict_GetItemString(cfg_obj, "market_neutral")) {
+    cfg.market_neutral = get_bool("market_neutral", true);
+  }
 
   cfg.truncation = get_double("truncation", 0.0);
   if (!std::isfinite(cfg.truncation) || cfg.truncation < 0.0 || cfg.truncation > 1.0)
     throw std::invalid_argument("truncation must be in [0, 1]");
 
-  std::string past = get_str("pasteurization", "ON");
-  if (past == "ON") cfg.pasteurize = true;
-  else if (past == "OFF") cfg.pasteurize = false;
-  else throw std::invalid_argument("Unsupported pasteurization: " + past);
+  if (PyDict_GetItemString(cfg_obj, "pasteurization")) {
+    std::string past = get_str("pasteurization", "ON");
+    if (past == "ON") cfg.pasteurize = true;
+    else if (past == "OFF") cfg.pasteurize = false;
+    else throw std::invalid_argument("Unsupported pasteurization: " + past);
+  } else if (PyDict_GetItemString(cfg_obj, "pasteurize")) {
+    cfg.pasteurize = get_bool("pasteurize", true);
+  }
 
   cfg.annual_days = get_int("annual_days", 252);
   if (cfg.annual_days < 1 || cfg.annual_days > 366)
@@ -316,27 +406,55 @@ SimConfig parse_config(PyObject* cfg_obj) {
 
   cfg.compute_ic = get_bool("compute_ic", true);
   cfg.save_bar_details = get_bool("save_bar_details", false);
+
+  PyObject* h_obj = PyDict_GetItemString(cfg_obj, "horizons");
+  if (h_obj && h_obj != Py_None) {
+    Owned seq{PySequence_Fast(h_obj, "horizons must be a sequence of positive integers")};
+    if (!seq.p) throw std::invalid_argument("horizons must be a sequence of positive integers");
+    const Py_ssize_t n = PySequence_Fast_GET_SIZE(seq.p);
+    std::vector<int> hs;
+    hs.reserve(static_cast<std::size_t>(n));
+    for (Py_ssize_t i = 0; i < n; ++i) {
+      PyObject* item = PySequence_Fast_GET_ITEM(seq.p, i);
+      if (PyBool_Check(item) || !PyLong_Check(item))
+        throw std::invalid_argument("horizon must be a positive integer");
+      long hv = PyLong_AsLong(item);
+      if (PyErr_Occurred() || hv < 1 || hv > 512)
+        throw std::invalid_argument("horizon must be in 1..512");
+      hs.push_back(static_cast<int>(hv));
+    }
+    if (!hs.empty()) {
+      std::sort(hs.begin(), hs.end());
+      hs.erase(std::unique(hs.begin(), hs.end()), hs.end());
+      cfg.horizons = std::move(hs);
+    }
+  }
   return cfg;
 }
 
-// Pearson and Spearman Rank IC (tie-averaged ranks) in pure C++
+// Cache-friendly Pearson and Spearman Rank IC (tie-averaged ranks) in pure C++
 struct IcPair {
   double pearson = kNaN;
   double spearman = kNaN;
 };
 
-void compute_ranks(const std::vector<double>& vals, std::vector<std::size_t>& idx, std::vector<double>& ranks) {
+using ValIdx = std::pair<double, std::uint32_t>;
+
+void compute_ranks_fast(const std::vector<double>& vals, std::vector<ValIdx>& pairs, std::vector<double>& ranks) {
   const std::size_t n = vals.size();
-  idx.resize(n);
-  std::iota(idx.begin(), idx.end(), 0);
-  std::sort(idx.begin(), idx.end(), [&](std::size_t a, std::size_t b) { return vals[a] < vals[b]; });
+  pairs.resize(n);
+  for (std::size_t i = 0; i < n; ++i) {
+    pairs[i] = {vals[i], static_cast<std::uint32_t>(i)};
+  }
+  std::sort(pairs.begin(), pairs.end(), [](const ValIdx& a, const ValIdx& b) { return a.first < b.first; });
   ranks.resize(n);
   std::size_t i = 0;
   while (i < n) {
     std::size_t j = i + 1;
-    while (j < n && vals[idx[j]] == vals[idx[i]]) ++j;
+    const double v = pairs[i].first;
+    while (j < n && pairs[j].first == v) ++j;
     const double avg_rank = 0.5 * static_cast<double>(i + j - 1);
-    for (std::size_t k = i; k < j; ++k) ranks[idx[k]] = avg_rank;
+    for (std::size_t k = i; k < j; ++k) ranks[pairs[k].second] = avg_rank;
     i = j;
   }
 }
@@ -344,15 +462,20 @@ void compute_ranks(const std::vector<double>& vals, std::vector<std::size_t>& id
 double pearson_corr(const std::vector<double>& a, const std::vector<double>& b) {
   const std::size_t n = a.size();
   if (n < 2) return kNaN;
-  long double mx = 0.0L, my = 0.0L, xx = 0.0L, yy = 0.0L, xy = 0.0L;
+  long double sx = 0.0L, sy = 0.0L;
+  for (std::size_t i = 0; i < n; ++i) {
+    sx += static_cast<long double>(a[i]);
+    sy += static_cast<long double>(b[i]);
+  }
+  const long double mx = sx / static_cast<long double>(n);
+  const long double my = sy / static_cast<long double>(n);
+  long double xx = 0.0L, yy = 0.0L, xy = 0.0L;
   for (std::size_t i = 0; i < n; ++i) {
     const long double dx = static_cast<long double>(a[i]) - mx;
     const long double dy = static_cast<long double>(b[i]) - my;
-    mx += dx / static_cast<long double>(i + 1);
-    my += dy / static_cast<long double>(i + 1);
-    xx += dx * (static_cast<long double>(a[i]) - mx);
-    yy += dy * (static_cast<long double>(b[i]) - my);
-    xy += dx * (static_cast<long double>(b[i]) - my);
+    xx += dx * dx;
+    yy += dy * dy;
+    xy += dx * dy;
   }
   if (xx <= 0.0L || yy <= 0.0L) return kNaN;
   return std::clamp(static_cast<double>(xy / std::sqrt(xx * yy)), -1.0, 1.0);
@@ -360,7 +483,7 @@ double pearson_corr(const std::vector<double>& a, const std::vector<double>& b) 
 
 IcPair compute_ic_pair(const double* f, const double* r, std::size_t n_symbols, int min_pairs,
                        std::vector<double>& xv, std::vector<double>& yv,
-                       std::vector<std::size_t>& idx, std::vector<double>& rx, std::vector<double>& ry) {
+                       std::vector<ValIdx>& pairs, std::vector<double>& rx, std::vector<double>& ry) {
   xv.clear();
   yv.clear();
   for (std::size_t n = 0; n < n_symbols; ++n) {
@@ -372,100 +495,14 @@ IcPair compute_ic_pair(const double* f, const double* r, std::size_t n_symbols, 
   IcPair out;
   if (static_cast<int>(xv.size()) < min_pairs) return out;
   out.pearson = pearson_corr(xv, yv);
-  compute_ranks(xv, idx, rx);
-  compute_ranks(yv, idx, ry);
+  compute_ranks_fast(xv, pairs, rx);
+  compute_ranks_fast(yv, pairs, ry);
   out.spearman = pearson_corr(rx, ry);
   return out;
 }
 
-// Target weight builder: matches alpha_targets.cpp semantics
-// (pasteurization -> MARKET/NONE neutralization -> L1 normalize -> truncation clip WITHOUT renormalizing)
-struct WeightBuildResult {
-  bool usable = false;
-  std::size_t long_count = 0;
-  std::size_t short_count = 0;
-  double gross = 0.0;
-  double net = 0.0;
-  double unallocated_gross = 1.0;
-};
-
-WeightBuildResult build_weights_cpp(
-    const double* raw, const std::uint8_t* valid_mask, std::size_t n_symbols,
-    bool pasteurize, bool market_neutral, double cap,
-    std::vector<double>& out_weights,
-    std::vector<std::size_t>& selected, std::vector<long double>& vals) {
-  out_weights.assign(n_symbols, 0.0);
-  selected.clear();
-  vals.clear();
-  for (std::size_t n = 0; n < n_symbols; ++n) {
-    if ((!pasteurize || valid_mask[n] != 0) && std::isfinite(raw[n])) {
-      selected.push_back(n);
-      vals.push_back(static_cast<long double>(raw[n]));
-    }
-  }
-  WeightBuildResult res;
-  if (vals.empty()) {
-    res.usable = false;
-    res.gross = kNaN;
-    res.net = kNaN;
-    res.unallocated_gross = kNaN;
-    return res;
-  }
-
-  const bool constant = market_neutral &&
-      std::all_of(vals.begin(), vals.end(), [&](long double v) { return v == vals.front(); });
-  if (constant) {
-    res.usable = true;
-    res.gross = 0.0;
-    res.net = 0.0;
-    res.unallocated_gross = 1.0;
-    return res;
-  }
-
-  if (market_neutral) {
-    long double mean = 0.0L;
-    for (std::size_t i = 0; i < vals.size(); ++i)
-      mean += (vals[i] - mean) / static_cast<long double>(i + 1);
-    for (auto& v : vals) v -= mean;
-  }
-
-  long double norm = 0.0L;
-  for (auto v : vals) norm += std::abs(v);
-  if (!std::isfinite(norm)) {
-    res.usable = false;
-    res.gross = kNaN;
-    res.net = kNaN;
-    res.unallocated_gross = kNaN;
-    return res;
-  }
-  if (norm == 0.0L) {
-    res.usable = true;
-    res.gross = 0.0;
-    res.net = 0.0;
-    res.unallocated_gross = 1.0;
-    return res;
-  }
-
-  long double gross = 0.0L;
-  long double net = 0.0L;
-  for (std::size_t i = 0; i < vals.size(); ++i) {
-    double w = static_cast<double>(vals[i] / norm);
-    if (cap > 0.0) w = std::clamp(w, -cap, cap);
-    out_weights[selected[i]] = w;
-    gross += std::abs(static_cast<long double>(w));
-    net += static_cast<long double>(w);
-    if (w > 0.0) ++res.long_count;
-    else if (w < 0.0) ++res.short_count;
-  }
-  res.usable = true;
-  res.gross = static_cast<double>(gross);
-  res.net = static_cast<double>(net);
-  res.unallocated_gross = std::max(0.0, 1.0 - res.gross);
-  return res;
-}
-
 // ---------------------------------------------------------------------------
-// Portfolio Book State (reusable for Alpha and Quantile Group books)
+// Portfolio Book State (NAV-normalized drifted weights & formal missing-return)
 // ---------------------------------------------------------------------------
 
 struct BookState {
@@ -479,6 +516,7 @@ struct BookState {
   std::size_t short_count = 0;
   double gross = 0.0;
   double net = 0.0;
+  double unallocated_gross = 1.0;
 
   // Daily aggregator (supports streaming across mid-day chunk splits)
   bool has_current_day = false;
@@ -491,6 +529,7 @@ struct BookState {
   double day_short_sum = 0.0;
   double day_gross_sum = 0.0;
   double day_net_sum = 0.0;
+  double day_unalloc_sum = 0.0;
   std::size_t day_bars = 0;
 
   // Compact O(D) daily outputs
@@ -501,6 +540,7 @@ struct BookState {
   std::vector<double> daily_short_counts;
   std::vector<double> daily_gross_exposures;
   std::vector<double> daily_net_exposures;
+  std::vector<double> daily_unallocated_gross;
 
   // Optional bar-level outputs
   std::vector<double> bar_returns;
@@ -519,11 +559,12 @@ struct BookState {
     daily_short_counts.push_back(day_short_sum / denom);
     daily_gross_exposures.push_back(day_gross_sum / denom);
     daily_net_exposures.push_back(day_net_sum / denom);
+    daily_unallocated_gross.push_back(day_unalloc_sum / denom);
     day_factor = 1.0L;
     day_valid = true;
     day_has_obs = false;
     day_turnover = 0.0L;
-    day_long_sum = day_short_sum = day_gross_sum = day_net_sum = 0.0;
+    day_long_sum = day_short_sum = day_gross_sum = day_net_sum = day_unalloc_sum = 0.0;
     day_bars = 0;
   }
 
@@ -538,6 +579,10 @@ struct BookState {
   }
 
   // Phase 1: mark-to-market existing book on R[t]
+  // Formal missing-return rule: confirmed suspensions/no-trade have finite r==0.0 from
+  // volume-zero-v1; non-finite r on an active nonzero holding invalidates the bar (never
+  // silently filled with 0.0).
+  // Updates drifted exposures normalized by current NAV (wealth).
   double valuate_bar(const double* r_row, std::int64_t day_id, bool record_bar) {
     ensure_day(day_id);
     double bar_ret = 0.0;
@@ -552,12 +597,7 @@ struct BookState {
       bool valid = true;
       for (std::size_t n : active_indices) {
         const double r = r_row[n];
-        if (!std::isfinite(growth[n])) {
-          valid = false;
-        } else if (!std::isfinite(r)) {
-          // Missing/delisted bar for an active holding: hold prior growth (0% bar return)
-          delta += static_cast<long double>(target_w[n]) * (static_cast<long double>(growth[n]) - 1.0L);
-        } else if (r < -1.0) {
+        if (!std::isfinite(growth[n]) || !std::isfinite(r) || r < -1.0) {
           valid = false;
           growth[n] = kNaN;
         } else {
@@ -572,6 +612,20 @@ struct BookState {
       } else {
         bar_ret = wealth / prev_wealth - 1.0;
         prev_wealth = wealth;
+        // Update actual NAV-normalized drifted gross/net exposures
+        if (wealth > 0.0) {
+          long double d_gross = 0.0L;
+          long double d_net = 0.0L;
+          const long double inv_w = 1.0L / static_cast<long double>(wealth);
+          for (std::size_t n : active_indices) {
+            const long double actual_w = static_cast<long double>(target_w[n]) * static_cast<long double>(growth[n]) * inv_w;
+            d_gross += std::abs(actual_w);
+            d_net += actual_w;
+          }
+          gross = static_cast<double>(d_gross);
+          net = static_cast<double>(d_net);
+          unallocated_gross = std::max(0.0, 1.0 - gross);
+        }
       }
     }
 
@@ -585,16 +639,18 @@ struct BookState {
     day_short_sum += static_cast<double>(short_count);
     day_gross_sum += std::isfinite(gross) ? gross : 0.0;
     day_net_sum += std::isfinite(net) ? net : 0.0;
+    day_unalloc_sum += std::isfinite(unallocated_gross) ? unallocated_gross : 0.0;
     ++day_bars;
 
     if (record_bar) bar_returns.push_back(bar_ret);
     return bar_ret;
   }
 
-  // Phase 2: rebalance at bar t close using drifted weights
+  // Phase 2: rebalance at bar t close using NAV-normalized actual drifted weights:
+  // actual_w[n] = (target_w[n] * growth[n]) / prev_wealth
   double rebalance(const std::vector<double>& new_w, bool usable,
                    std::size_t new_long, std::size_t new_short,
-                   double new_gross, double new_net,
+                   double new_gross, double new_net, double new_unalloc,
                    std::int64_t day_id, bool record_bar) {
     ensure_day(day_id);
     double turnover = 0.0;
@@ -605,10 +661,13 @@ struct BookState {
     } else {
       long double traded = 0.0L;
       const std::size_t n_symbols = target_w.size();
-      if (has_book && book_valid) {
+      if (has_book && book_valid && prev_wealth > 0.0) {
+        const long double inv_w = 1.0L / static_cast<long double>(prev_wealth);
         for (std::size_t n = 0; n < n_symbols; ++n) {
-          const double drifted = (target_w[n] != 0.0) ? (target_w[n] * growth[n]) : 0.0;
-          traded += std::abs(static_cast<long double>(new_w[n]) - static_cast<long double>(drifted));
+          const long double drifted = (target_w[n] != 0.0)
+              ? (static_cast<long double>(target_w[n]) * static_cast<long double>(growth[n]) * inv_w)
+              : 0.0L;
+          traded += std::abs(static_cast<long double>(new_w[n]) - drifted);
         }
       } else {
         for (std::size_t n = 0; n < n_symbols; ++n) {
@@ -629,6 +688,7 @@ struct BookState {
       short_count = new_short;
       gross = new_gross;
       net = new_net;
+      unallocated_gross = new_unalloc;
     }
     if (std::isfinite(turnover)) day_turnover += static_cast<long double>(turnover);
     if (record_bar) bar_turnovers.push_back(turnover);
@@ -640,7 +700,7 @@ struct BookState {
   }
 };
 
-// Compound NAV summary stats in pure C++ (no legacy 2x book_pnl)
+// Compound NAV summary stats in pure C++
 struct NavMetrics {
   std::size_t trading_days = 0;
   std::size_t valid_days = 0;
@@ -658,6 +718,7 @@ struct NavMetrics {
   double avg_short_count = kNaN;
   double avg_gross_exposure = kNaN;
   double avg_net_exposure = kNaN;
+  double avg_unallocated_gross = kNaN;
   std::vector<double> nav;
   std::vector<double> drawdown;
 };
@@ -750,6 +811,7 @@ NavMetrics compute_nav_metrics(const BookState& book, int annual_days) {
   m.avg_short_count = avg_vec(book.daily_short_counts);
   m.avg_gross_exposure = avg_vec(book.daily_gross_exposures);
   m.avg_net_exposure = avg_vec(book.daily_net_exposures);
+  m.avg_unallocated_gross = avg_vec(book.daily_unallocated_gross);
   return m;
 }
 
@@ -795,9 +857,13 @@ struct PendingSignal {
   std::vector<double> raw_factor; // only populated when groups > 0
 };
 
-struct PendingIc {
-  std::size_t target_bar = 0;
+// Streaming multi-horizon forward IC tracker: O(max_horizon * N) bounded memory
+struct PendingMultiIc {
+  std::size_t start_return_bar = 0; // first bar whose return is compounded (t_pub + delay + 1)
+  std::size_t next_h_idx = 0;       // index into cfg.horizons
+  std::size_t steps_done = 0;
   std::vector<double> raw_factor;
+  std::vector<double> cum_growth;   // initialized to 1.0; NaN if any bar missing
 };
 
 struct SimSession {
@@ -813,21 +879,23 @@ struct SimSession {
   std::vector<std::uint8_t> ones_mask;
 
   std::deque<PendingSignal> signal_queue;
-  std::deque<PendingIc> ic_queue;
+  std::deque<PendingMultiIc> ic_queue;
 
   BookState alpha_book;
   std::vector<std::string> group_names;
   std::vector<BookState> group_books;
 
-  std::vector<double> ic_series;
-  std::vector<double> rank_ic_series;
+  // Per-horizon IC / RankIC series (index matches cfg.horizons)
+  std::vector<std::vector<double>> horizon_ic_series;
+  std::vector<std::vector<double>> horizon_rank_ic_series;
 
   // Scratch buffers to avoid per-bar allocations
   std::vector<double> scratch_weights;
   std::vector<std::size_t> scratch_sel;
   std::vector<long double> scratch_vals;
   std::vector<double> scratch_xv, scratch_yv, scratch_rx, scratch_ry;
-  std::vector<std::size_t> scratch_idx;
+  std::vector<double> scratch_fwd_ret;
+  std::vector<ValIdx> scratch_pairs;
   std::vector<std::vector<double>> scratch_bt_args;
   std::vector<std::vector<std::uint8_t>> scratch_bt_ready;
 
@@ -836,7 +904,10 @@ struct SimSession {
         n_symbols(n_syms),
         ones_mask(n_syms, 1),
         alpha_book(n_syms),
+        horizon_ic_series(cfg.horizons.size()),
+        horizon_rank_ic_series(cfg.horizons.size()),
         scratch_weights(n_syms, 0.0),
+        scratch_fwd_ret(n_syms, kNaN),
         scratch_bt_args(1, std::vector<double>(n_syms, kNaN)),
         scratch_bt_ready(1, std::vector<std::uint8_t>(n_syms, 1)) {
     if (cfg.decay >= 2) {
@@ -863,6 +934,9 @@ struct SimSession {
   void step_chunk(const double* returns, const std::uint8_t* valid_mask, const std::int64_t* day_ids,
                   const double* factors, const std::uint8_t* pub_mask, const std::uint8_t* sig_mask,
                   std::size_t n_times) {
+    const std::size_t n_horizons = cfg.horizons.size();
+    const bool single_h1 = (n_horizons == 1 && cfg.horizons[0] == 1);
+
     for (std::size_t t = 0; t < n_times; ++t) {
       const double* r_row = returns + t * n_symbols;
       const std::uint8_t* v_row = valid_mask + t * n_symbols;
@@ -878,17 +952,47 @@ struct SimSession {
         }
       }
 
-      // Evaluate any pending IC whose target return bar is global_bar
-      while (!ic_queue.empty() && ic_queue.front().target_bar < global_bar) {
-        ic_queue.pop_front();
-      }
-      while (!ic_queue.empty() && ic_queue.front().target_bar == global_bar) {
-        auto pair = compute_ic_pair(
-            ic_queue.front().raw_factor.data(), r_row, n_symbols, cfg.min_ic_pairs,
-            scratch_xv, scratch_yv, scratch_idx, scratch_rx, scratch_ry);
-        if (std::isfinite(pair.pearson)) ic_series.push_back(pair.pearson);
-        if (std::isfinite(pair.spearman)) rank_ic_series.push_back(pair.spearman);
-        ic_queue.pop_front();
+      // Advance & evaluate pending single- or multi-horizon forward ICs
+      if (cfg.compute_ic && !ic_queue.empty()) {
+        for (auto& pic : ic_queue) {
+          if (global_bar < pic.start_return_bar) continue;
+          ++pic.steps_done;
+          if (single_h1) {
+            if (pic.steps_done == 1) {
+              auto pair = compute_ic_pair(
+                  pic.raw_factor.data(), r_row, n_symbols, cfg.min_ic_pairs,
+                  scratch_xv, scratch_yv, scratch_pairs, scratch_rx, scratch_ry);
+              if (std::isfinite(pair.pearson)) horizon_ic_series[0].push_back(pair.pearson);
+              if (std::isfinite(pair.spearman)) horizon_rank_ic_series[0].push_back(pair.spearman);
+              pic.next_h_idx = n_horizons;
+            }
+          } else {
+            // Compound r_row into pic.cum_growth
+            for (std::size_t n = 0; n < n_symbols; ++n) {
+              const double r = r_row[n];
+              if (std::isfinite(pic.cum_growth[n]) && std::isfinite(r) && r >= -1.0) {
+                pic.cum_growth[n] *= (1.0 + r);
+              } else {
+                pic.cum_growth[n] = kNaN;
+              }
+            }
+            while (pic.next_h_idx < n_horizons &&
+                   static_cast<int>(pic.steps_done) == cfg.horizons[pic.next_h_idx]) {
+              for (std::size_t n = 0; n < n_symbols; ++n) {
+                scratch_fwd_ret[n] = std::isfinite(pic.cum_growth[n]) ? (pic.cum_growth[n] - 1.0) : kNaN;
+              }
+              auto pair = compute_ic_pair(
+                  pic.raw_factor.data(), scratch_fwd_ret.data(), n_symbols, cfg.min_ic_pairs,
+                  scratch_xv, scratch_yv, scratch_pairs, scratch_rx, scratch_ry);
+              if (std::isfinite(pair.pearson)) horizon_ic_series[pic.next_h_idx].push_back(pair.pearson);
+              if (std::isfinite(pair.spearman)) horizon_rank_ic_series[pic.next_h_idx].push_back(pair.spearman);
+              ++pic.next_h_idx;
+            }
+          }
+        }
+        while (!ic_queue.empty() && ic_queue.front().next_h_idx >= n_horizons) {
+          ic_queue.pop_front();
+        }
       }
 
       // Phase 2: Publish factor & apply scheduled rebalance at bar t close (earns R[t+1] first)
@@ -918,9 +1022,12 @@ struct SimSession {
           signal_queue.push_back(std::move(sig));
 
           if (cfg.compute_ic) {
-            PendingIc pic;
-            pic.target_bar = global_bar + static_cast<std::size_t>(cfg.delay) + 1;
+            PendingMultiIc pic;
+            pic.start_return_bar = global_bar + static_cast<std::size_t>(cfg.delay) + 1;
             pic.raw_factor.assign(f_row, f_row + n_symbols);
+            if (!single_h1) {
+              pic.cum_growth.assign(n_symbols, 1.0);
+            }
             ic_queue.push_back(std::move(pic));
           }
         }
@@ -941,27 +1048,27 @@ struct SimSession {
       }
 
       if (rebalanced && in_signal_range) {
-        auto wres = build_weights_cpp(
+        // Unified weight builder shared with alpha_targets.cpp
+        auto wres = fp::build_alpha_weights_row(
             active_sig.decayed_factor.data(), v_row, n_symbols,
             cfg.pasteurize, cfg.market_neutral, cfg.truncation,
             scratch_weights, scratch_sel, scratch_vals);
         alpha_book.rebalance(
             scratch_weights, wres.usable, wres.long_count, wres.short_count,
-            wres.gross, wres.net, day_id, cfg.save_bar_details);
+            wres.gross, wres.net, wres.unallocated_gross, day_id, cfg.save_bar_details);
         ++rebalance_count;
 
-        // Quantile group portfolios if requested
+        // Quantile group portfolios if requested (cache-friendly ValIdx sort)
         if (cfg.groups >= 2) {
-          scratch_idx.clear();
+          scratch_pairs.clear();
           for (std::size_t n = 0; n < n_symbols; ++n) {
             if ((!cfg.pasteurize || v_row[n] != 0) && std::isfinite(active_sig.raw_factor[n])) {
-              scratch_idx.push_back(n);
+              scratch_pairs.push_back({active_sig.raw_factor[n], static_cast<std::uint32_t>(n)});
             }
           }
-          std::stable_sort(scratch_idx.begin(), scratch_idx.end(), [&](std::size_t a, std::size_t b) {
-            return active_sig.raw_factor[a] < active_sig.raw_factor[b];
-          });
-          const std::size_t sz = scratch_idx.size();
+          std::stable_sort(scratch_pairs.begin(), scratch_pairs.end(),
+                           [](const ValIdx& a, const ValIdx& b) { return a.first < b.first; });
+          const std::size_t sz = scratch_pairs.size();
           const std::size_t G = static_cast<std::size_t>(cfg.groups);
           for (std::size_t g = 0; g < G; ++g) {
             const std::size_t lo = (g * sz + G - 1) / G;
@@ -969,10 +1076,10 @@ struct SimSession {
             scratch_weights.assign(n_symbols, 0.0);
             if (hi > lo) {
               const double w = 1.0 / static_cast<double>(hi - lo);
-              for (std::size_t k = lo; k < hi; ++k) scratch_weights[scratch_idx[k]] = w;
-              group_books[g].rebalance(scratch_weights, true, hi - lo, 0, 1.0, 1.0, day_id, false);
+              for (std::size_t k = lo; k < hi; ++k) scratch_weights[scratch_pairs[k].second] = w;
+              group_books[g].rebalance(scratch_weights, true, hi - lo, 0, 1.0, 1.0, 0.0, day_id, false);
             } else {
-              group_books[g].rebalance(scratch_weights, false, 0, 0, kNaN, kNaN, day_id, false);
+              group_books[g].rebalance(scratch_weights, false, 0, 0, kNaN, kNaN, kNaN, day_id, false);
             }
           }
           // high_low: +0.5 top group, -0.5 bottom group
@@ -984,11 +1091,11 @@ struct SimSession {
           if (hi0 > lo0 && hi_last > lo_last) {
             const double ws = -0.5 / static_cast<double>(hi0 - lo0);
             const double wl = 0.5 / static_cast<double>(hi_last - lo_last);
-            for (std::size_t k = lo0; k < hi0; ++k) scratch_weights[scratch_idx[k]] = ws;
-            for (std::size_t k = lo_last; k < hi_last; ++k) scratch_weights[scratch_idx[k]] = wl;
-            group_books[G].rebalance(scratch_weights, true, hi_last - lo_last, hi0 - lo0, 1.0, 0.0, day_id, false);
+            for (std::size_t k = lo0; k < hi0; ++k) scratch_weights[scratch_pairs[k].second] = ws;
+            for (std::size_t k = lo_last; k < hi_last; ++k) scratch_weights[scratch_pairs[k].second] = wl;
+            group_books[G].rebalance(scratch_weights, true, hi_last - lo_last, hi0 - lo0, 1.0, 0.0, 0.0, day_id, false);
           } else {
-            group_books[G].rebalance(scratch_weights, false, 0, 0, kNaN, kNaN, day_id, false);
+            group_books[G].rebalance(scratch_weights, false, 0, 0, kNaN, kNaN, kNaN, day_id, false);
           }
         }
       } else if (in_signal_range && alpha_book.has_book) {
@@ -1004,8 +1111,8 @@ struct SimSession {
     for (auto& gb : group_books) gb.flush_day();
 
     const NavMetrics nm = compute_nav_metrics(alpha_book, cfg.annual_days);
-    const SeriesSummary ic_s = summarize_series(ic_series);
-    const SeriesSummary ric_s = summarize_series(rank_ic_series);
+    const SeriesSummary ic_s = summarize_series(horizon_ic_series[0]);
+    const SeriesSummary ric_s = summarize_series(horizon_rank_ic_series[0]);
 
     Owned out{PyDict_New()};
     Owned summary{PyDict_New()};
@@ -1029,6 +1136,8 @@ struct SimSession {
     put(summary.p, "short_count", number(nm.avg_short_count));
     put(summary.p, "gross_exposure", number(nm.avg_gross_exposure));
     put(summary.p, "net_exposure", number(nm.avg_net_exposure));
+    put(summary.p, "unallocated_gross", number(nm.avg_unallocated_gross));
+    put(summary.p, "unused_cash_ratio", number(nm.avg_unallocated_gross));
     put(summary.p, "ic_mean", number(ic_s.mean));
     put(summary.p, "ic_std", number(ic_s.sd));
     put(summary.p, "icir", number(ic_s.ir));
@@ -1045,6 +1154,7 @@ struct SimSession {
     put(series.p, "turnover", make_numpy_1d_float64(alpha_book.daily_turnovers));
     put(series.p, "gross_exposure", make_numpy_1d_float64(alpha_book.daily_gross_exposures));
     put(series.p, "net_exposure", make_numpy_1d_float64(alpha_book.daily_net_exposures));
+    put(series.p, "unallocated_gross", make_numpy_1d_float64(alpha_book.daily_unallocated_gross));
     put(series.p, "long_count", make_numpy_1d_float64(alpha_book.daily_long_counts));
     put(series.p, "short_count", make_numpy_1d_float64(alpha_book.daily_short_counts));
     if (cfg.save_bar_details) {
@@ -1061,6 +1171,28 @@ struct SimSession {
     put(diag.p, "publication_count", PyLong_FromSize_t(publication_count));
     put(diag.p, "rebalance_count", PyLong_FromSize_t(rebalance_count));
     put(diag.p, "basis", PyUnicode_FromString("compound_nav"));
+
+    if (cfg.horizons.size() > 1) {
+      Owned h_dict{PyDict_New()};
+      if (!h_dict.p) throw std::bad_alloc();
+      for (std::size_t idx = 0; idx < cfg.horizons.size(); ++idx) {
+        const SeriesSummary hs = summarize_series(horizon_ic_series[idx]);
+        const SeriesSummary hrs = summarize_series(horizon_rank_ic_series[idx]);
+        Owned item{PyDict_New()};
+        if (!item.p) throw std::bad_alloc();
+        put(item.p, "ic_count", PyLong_FromSize_t(hs.n));
+        put(item.p, "ic_mean", number(hs.mean));
+        put(item.p, "ic_std", number(hs.sd));
+        put(item.p, "icir", number(hs.ir));
+        put(item.p, "rank_ic_count", PyLong_FromSize_t(hrs.n));
+        put(item.p, "rank_ic_mean", number(hrs.mean));
+        put(item.p, "rank_ic_std", number(hrs.sd));
+        put(item.p, "rank_icir", number(hrs.ir));
+        const std::string key = std::to_string(cfg.horizons[idx]);
+        put(h_dict.p, key.c_str(), Py_NewRef(item.p));
+      }
+      put(diag.p, "horizons", Py_NewRef(h_dict.p));
+    }
 
     if (!group_books.empty()) {
       Owned groups_dict{PyDict_New()};
@@ -1107,7 +1239,7 @@ PyObject* sim_compute_returns(PyObject*, PyObject* args, PyObject* kwargs) {
   try {
     static const char* kwlist[] = {
         "close", "prev_close", "mode", "trading_day_id", "volume", "turnover",
-        "member", "carry_last_close", "carry_last_day_id", nullptr};
+        "member", "carry_last_close", "carry_last_day_id", "carry_prev_missing", nullptr};
     PyObject* close_obj = nullptr;
     PyObject* prev_obj = Py_None;
     const char* mode_c = "daily";
@@ -1117,11 +1249,12 @@ PyObject* sim_compute_returns(PyObject*, PyObject* args, PyObject* kwargs) {
     PyObject* mem_obj = Py_None;
     PyObject* carry_close_obj = Py_None;
     PyObject* carry_day_obj = Py_None;
+    PyObject* carry_miss_obj = Py_None;
 
     if (!PyArg_ParseTupleAndKeywords(
-            args, kwargs, "O|OsOOOOOO:sim_compute_returns", const_cast<char**>(kwlist),
+            args, kwargs, "O|OsOOOOOOO:sim_compute_returns", const_cast<char**>(kwlist),
             &close_obj, &prev_obj, &mode_c, &day_id_obj, &vol_obj, &turn_obj, &mem_obj,
-            &carry_close_obj, &carry_day_obj)) {
+            &carry_close_obj, &carry_day_obj, &carry_miss_obj)) {
       return nullptr;
     }
 
@@ -1168,6 +1301,7 @@ PyObject* sim_compute_returns(PyObject*, PyObject* args, PyObject* kwargs) {
 
     std::vector<double> last_close(N, kNaN);
     std::vector<std::int64_t> last_day(N, std::numeric_limits<std::int64_t>::min());
+    std::vector<std::uint8_t> last_missing(N, 0);
     if (carry_close_obj != Py_None) {
       Float1DView cc(carry_close_obj, "carry_last_close");
       if (cc.size != N) throw std::invalid_argument("carry_last_close length must match N");
@@ -1178,10 +1312,21 @@ PyObject* sim_compute_returns(PyObject*, PyObject* args, PyObject* kwargs) {
       if (cd.size != N) throw std::invalid_argument("carry_last_day_id length must match N");
       std::memcpy(last_day.data(), cd.data, N * sizeof(std::int64_t));
     }
+    if (carry_miss_obj != Py_None) {
+      Mask1DView cm(carry_miss_obj, "carry_prev_missing");
+      if (cm.size != N) throw std::invalid_argument("carry_prev_missing length must match N");
+      std::memcpy(last_missing.data(), cm.data, N);
+    }
 
-    std::vector<double> out_ret(T * N, kNaN);
+    // Allocate output bytes buffer ONCE to avoid intermediate std::vector copy
+    const std::size_t cells = T * N;
+    Owned bytes{PyBytes_FromStringAndSize(nullptr, static_cast<Py_ssize_t>(cells * sizeof(double)))};
+    if (!bytes.p) throw std::bad_alloc();
+    double* out_ret = reinterpret_cast<double*>(PyBytes_AS_STRING(bytes.p));
+
     std::size_t missing_prev_count = 0;
     std::size_t invalid_price_count = 0;
+    std::size_t missing_minute_gap_count = 0;
 
     PyThreadState* thread = PyEval_SaveThread();
     try {
@@ -1190,13 +1335,14 @@ PyObject* sim_compute_returns(PyObject*, PyObject* args, PyObject* kwargs) {
         parallel_for(T, N, [&](std::size_t t) {
           const double* c_row = closes.row(t);
           const double* p_row = prevs.row(t);
-          double* r_row = out_ret.data() + t * N;
+          double* r_row = out_ret + t * N;
           const double* v_row = has_vol_policy ? vols.row(t) : nullptr;
           const double* a_row = has_vol_policy ? turns.row(t) : nullptr;
           const std::uint8_t* m_row = has_vol_policy ? mems.row(t) : nullptr;
           std::size_t local_mp = 0, local_ip = 0;
 
           for (std::size_t n = 0; n < N; ++n) {
+            r_row[n] = kNaN;
             const double c = c_row[n];
             const double p = p_row[n];
             if (has_vol_policy) {
@@ -1217,7 +1363,6 @@ PyObject* sim_compute_returns(PyObject*, PyObject* args, PyObject* kwargs) {
               ++local_ip;
               continue;
             }
-            // Preserve exact two-operation binary64 order (close / prev_close) - 1
             double val = c / p;
             val -= 1.0;
             if (std::isfinite(val)) r_row[n] = val;
@@ -1228,15 +1373,17 @@ PyObject* sim_compute_returns(PyObject*, PyObject* args, PyObject* kwargs) {
         missing_prev_count = mp.load();
         invalid_price_count = ip.load();
       } else {
-        // Intraday: parallelize across symbols (each symbol has sequential intraday state)
-        std::atomic<std::size_t> mp{0}, ip{0};
+        // Intraday: parallelize across symbols
+        std::atomic<std::size_t> mp{0}, ip{0}, mg{0};
         parallel_for(N, T, [&](std::size_t n) {
           double prev_valid_c = last_close[n];
           std::int64_t prev_d = last_day[n];
-          std::size_t local_mp = 0, local_ip = 0;
+          bool prev_was_missing = (last_missing[n] != 0);
+          std::size_t local_mp = 0, local_ip = 0, local_mg = 0;
 
           for (std::size_t t = 0; t < T; ++t) {
             const std::size_t idx = t * N + n;
+            out_ret[idx] = kNaN;
             const std::int64_t d = day_ids.data[t];
             const double c = closes.data[idx];
 
@@ -1245,24 +1392,30 @@ PyObject* sim_compute_returns(PyObject*, PyObject* args, PyObject* kwargs) {
               const double a = turns.data[idx];
               const bool mem = mems.data[idx] != 0;
               if (std::isfinite(v) && v == 0.0 && std::isfinite(a) && a == 0.0 && mem) {
+                // Confirmed no-trade / suspension inside lifetime -> 0.0 return (not missing)
                 out_ret[idx] = 0.0;
                 if (std::isfinite(c) && c > 0.0) {
                   prev_valid_c = c;
                   prev_d = d;
                 }
+                prev_was_missing = false;
                 continue;
               }
-              if (!(std::isfinite(v) && v > 0.0)) continue;
+              if (!(std::isfinite(v) && v > 0.0)) {
+                prev_was_missing = true;
+                continue;
+              }
             }
 
             if (!std::isfinite(c) || c < 0.0) {
               if (std::isfinite(c)) ++local_ip;
+              prev_was_missing = true;
               continue;
             }
 
             const bool is_new_day = (d != prev_d);
             if (is_new_day) {
-              // First valid minute of a new trading day MUST use daily prev_close[t, n]
+              // First valid bar of a new trading day MUST use daily prev_close[t, n]
               const double p = has_prev ? prevs.data[idx] : kNaN;
               if (std::isfinite(p) && p > 0.0) {
                 double val = c / p;
@@ -1271,23 +1424,33 @@ PyObject* sim_compute_returns(PyObject*, PyObject* args, PyObject* kwargs) {
               } else {
                 ++local_mp;
               }
+            } else if (prev_was_missing) {
+              // Prior minute(s) were missing: do NOT disguise multi-minute gap as a single-minute return
+              ++local_mg;
             } else if (std::isfinite(prev_valid_c) && prev_valid_c > 0.0) {
               double val = c / prev_valid_c;
               val -= 1.0;
               if (std::isfinite(val)) out_ret[idx] = val;
             }
+
             if (c > 0.0) {
               prev_valid_c = c;
               prev_d = d;
+              prev_was_missing = false;
+            } else {
+              prev_was_missing = true;
             }
           }
           last_close[n] = prev_valid_c;
           last_day[n] = prev_d;
+          last_missing[n] = prev_was_missing ? 1 : 0;
           mp.fetch_add(local_mp, std::memory_order_relaxed);
           ip.fetch_add(local_ip, std::memory_order_relaxed);
+          mg.fetch_add(local_mg, std::memory_order_relaxed);
         });
         missing_prev_count = mp.load();
         invalid_price_count = ip.load();
+        missing_minute_gap_count = mg.load();
       }
     } catch (...) {
       PyEval_RestoreThread(thread);
@@ -1295,20 +1458,16 @@ PyObject* sim_compute_returns(PyObject*, PyObject* args, PyObject* kwargs) {
     }
     PyEval_RestoreThread(thread);
 
-    const std::size_t cells = T * N;
-    Owned bytes{PyBytes_FromStringAndSize(
-        reinterpret_cast<const char*>(out_ret.data()),
-        static_cast<Py_ssize_t>(cells * sizeof(double)))};
-    if (!bytes.p) throw std::bad_alloc();
-
     Owned res{PyDict_New()};
     Owned diag{PyDict_New()};
     if (!res.p || !diag.p) throw std::bad_alloc();
     put(res.p, "returns", matrix_array(bytes.p, T, N));
     put(res.p, "carry_last_close", make_numpy_1d_float64(last_close));
     put(res.p, "carry_last_day_id", make_numpy_1d_int64(last_day));
+    put(res.p, "carry_prev_missing", make_numpy_1d_uint8(last_missing));
     put(diag.p, "missing_prev_close", PyLong_FromSize_t(missing_prev_count));
     put(diag.p, "invalid_price", PyLong_FromSize_t(invalid_price_count));
+    put(diag.p, "missing_minute_gaps", PyLong_FromSize_t(missing_minute_gap_count));
     put(res.p, "diagnostics", Py_NewRef(diag.p));
     return Py_NewRef(res.p);
   } catch (const std::bad_alloc&) {
@@ -1336,15 +1495,18 @@ PyObject* sim_aggregate_returns(PyObject*, PyObject* args) {
 
     const std::size_t K = starts.size;
     const std::size_t N = rets.cols;
-    std::vector<double> out(K * N, kNaN);
+    Owned bytes{PyBytes_FromStringAndSize(nullptr, static_cast<Py_ssize_t>(K * N * sizeof(double)))};
+    if (!bytes.p) throw std::bad_alloc();
+    double* out = reinterpret_cast<double*>(PyBytes_AS_STRING(bytes.p));
 
     PyThreadState* thread = PyEval_SaveThread();
     try {
       parallel_for(K, N, [&](std::size_t k) {
+        double* dst = out + k * N;
+        for (std::size_t n = 0; n < N; ++n) dst[n] = kNaN;
         const std::int64_t s = starts.data[k];
         const std::int64_t e = ends.data[k];
         if (s < 0 || e <= s || static_cast<std::size_t>(e) > rets.rows) return;
-        double* dst = out.data() + k * N;
         for (std::size_t n = 0; n < N; ++n) {
           long double prod = 1.0L;
           bool valid = true;
@@ -1364,11 +1526,6 @@ PyObject* sim_aggregate_returns(PyObject*, PyObject* args) {
       throw;
     }
     PyEval_RestoreThread(thread);
-
-    Owned bytes{PyBytes_FromStringAndSize(
-        reinterpret_cast<const char*>(out.data()),
-        static_cast<Py_ssize_t>(out.size() * sizeof(double)))};
-    if (!bytes.p) throw std::bad_alloc();
     return matrix_array(bytes.p, K, N);
   } catch (const std::bad_alloc&) {
     return PyErr_NoMemory();
@@ -1379,7 +1536,157 @@ PyObject* sim_aggregate_returns(PyObject*, PyObject* args) {
 }
 
 // ---------------------------------------------------------------------------
-// 3. Shared Prepared Market Capsule
+// 2b. Unified C++20 Dynamic Forward Adjustment (reuses factorpool::market)
+// ---------------------------------------------------------------------------
+
+PyObject* sim_compute_adjustment(PyObject*, PyObject* args, PyObject* kwargs) {
+  try {
+    static const char* kwlist[] = {
+        "dates", "close", "prev_close", "volume", "turnover", "member", "suspended", "state", nullptr};
+    PyObject *dates_obj = nullptr, *close_obj = nullptr, *prev_obj = nullptr;
+    PyObject *vol_obj = Py_None, *turn_obj = Py_None, *mem_obj = Py_None,
+             *susp_obj = Py_None, *state_obj = Py_None;
+    if (!PyArg_ParseTupleAndKeywords(
+            args, kwargs, "OOO|OOOOO:sim_compute_adjustment", const_cast<char**>(kwlist),
+            &dates_obj, &close_obj, &prev_obj, &vol_obj, &turn_obj, &mem_obj, &susp_obj, &state_obj)) {
+      return nullptr;
+    }
+    const Int64_1DView dates(dates_obj, "dates");
+    const Float2DView closes(close_obj, "close");
+    const Float2DView prevs(prev_obj, "prev_close");
+    const std::size_t D = closes.rows;
+    const std::size_t N = closes.cols;
+    if (dates.size != D) throw std::invalid_argument("dates length must match close rows");
+    if (prevs.rows != D || prevs.cols != N) throw std::invalid_argument("prev_close shape must match close");
+
+    std::vector<double> def_vol, def_turn, def_mem, def_susp;
+    Float2DView vols, turns, mems, susps;
+    auto bind_or_default = [&](PyObject* obj, const char* name, Float2DView& view,
+                               std::vector<double>& fallback, double fill_val) -> mkt::MatrixView {
+      if (obj != Py_None) {
+        view.bind(obj, name);
+        if (view.rows != D || view.cols != N)
+          throw std::invalid_argument(std::string(name) + " shape must match close");
+        return {std::span<const double>(view.data, D * N), D, N};
+      }
+      fallback.assign(D * N, fill_val);
+      return {std::span<const double>(fallback.data(), D * N), D, N};
+    };
+
+    mkt::Inputs in;
+    in.close = {std::span<const double>(closes.data, D * N), D, N};
+    in.previous = {std::span<const double>(prevs.data, D * N), D, N};
+    in.volume = bind_or_default(vol_obj, "volume", vols, def_vol, 1.0);
+    in.turnover = bind_or_default(turn_obj, "turnover", turns, def_turn, kNaN);
+    in.member = bind_or_default(mem_obj, "member", mems, def_mem, 1.0);
+    in.suspended = bind_or_default(susp_obj, "suspended", susps, def_susp, 0.0);
+
+    const mkt::AdjustmentState* prev_state = nullptr;
+    if (state_obj != Py_None) {
+      prev_state = static_cast<const mkt::AdjustmentState*>(
+          PyCapsule_GetPointer(state_obj, kAdjStateCapsuleName));
+      if (!prev_state) throw std::invalid_argument("Invalid adjustment state capsule");
+    }
+
+    mkt::AdjustmentResult adj;
+    PyThreadState* thread = PyEval_SaveThread();
+    try {
+      adj = mkt::derive_adjustment(std::span<const std::int64_t>(dates.data, D), in, prev_state);
+    } catch (...) {
+      PyEval_RestoreThread(thread);
+      throw;
+    }
+    PyEval_RestoreThread(thread);
+
+    const std::size_t cells = D * N;
+    Owned f_bytes{PyBytes_FromStringAndSize(reinterpret_cast<const char*>(adj.factor.data()),
+                                            static_cast<Py_ssize_t>(cells * sizeof(double)))};
+    Owned q_bytes{PyBytes_FromStringAndSize(reinterpret_cast<const char*>(adj.q.data()),
+                                            static_cast<Py_ssize_t>(cells * sizeof(double)))};
+    Owned s_bytes{PyBytes_FromStringAndSize(reinterpret_cast<const char*>(adj.segment.data()),
+                                            static_cast<Py_ssize_t>(cells * sizeof(std::int64_t)))};
+    Owned k_bytes{PyBytes_FromStringAndSize(reinterpret_cast<const char*>(adj.known.data()),
+                                            static_cast<Py_ssize_t>(cells))};
+    if (!f_bytes.p || !q_bytes.p || !s_bytes.p || !k_bytes.p) throw std::bad_alloc();
+
+    auto next_state = std::make_unique<mkt::AdjustmentState>(std::move(adj.state));
+    Owned state_cap{PyCapsule_New(next_state.get(), kAdjStateCapsuleName, destroy_adj_state_capsule)};
+    if (!state_cap.p) throw std::bad_alloc();
+    next_state.release();
+
+    Owned out{PyDict_New()};
+    if (!out.p) throw std::bad_alloc();
+    put(out.p, "factor", matrix_array(f_bytes.p, D, N));
+    put(out.p, "q", matrix_array(q_bytes.p, D, N));
+    put(out.p, "segment", make_numpy_2d_typed(s_bytes.p, D, N, "int64"));
+    put(out.p, "known", make_numpy_2d_typed(k_bytes.p, D, N, "bool"));
+    put(out.p, "state", Py_NewRef(state_cap.p));
+    return Py_NewRef(out.p);
+  } catch (const std::bad_alloc&) {
+    return PyErr_NoMemory();
+  } catch (const std::exception& e) {
+    if (!PyErr_Occurred()) PyErr_SetString(PyExc_ValueError, e.what());
+    return nullptr;
+  }
+}
+
+PyObject* sim_adjust_window(PyObject*, PyObject* args, PyObject* kwargs) {
+  try {
+    static const char* kwlist[] = {
+        "values", "hist_q", "basis_q", "hist_segment", "basis_segment", "inverse", nullptr};
+    PyObject *val_obj = nullptr, *hq_obj = nullptr, *bq_obj = nullptr,
+             *hs_obj = nullptr, *bs_obj = nullptr;
+    int inverse = 0;
+    if (!PyArg_ParseTupleAndKeywords(
+            args, kwargs, "OOOOO|p:sim_adjust_window", const_cast<char**>(kwlist),
+            &val_obj, &hq_obj, &bq_obj, &hs_obj, &bs_obj, &inverse)) {
+      return nullptr;
+    }
+    const Float2DView vals(val_obj, "values");
+    const Float2DView hq(hq_obj, "hist_q");
+    const Float1DView bq(bq_obj, "basis_q");
+    const Int64_2DView hs(hs_obj, "hist_segment");
+    const Int64_1DView bs(bs_obj, "basis_segment");
+    const std::size_t W = vals.rows;
+    const std::size_t N = vals.cols;
+    if (hq.rows != W || hq.cols != N || hs.rows != W || hs.cols != N)
+      throw std::invalid_argument("hist_q and hist_segment shapes must match values (W, N)");
+    if (bq.size != N || bs.size != N)
+      throw std::invalid_argument("basis_q and basis_segment lengths must match N");
+
+    Owned bytes{PyBytes_FromStringAndSize(nullptr, static_cast<Py_ssize_t>(W * N * sizeof(double)))};
+    if (!bytes.p) throw std::bad_alloc();
+    double* out = reinterpret_cast<double*>(PyBytes_AS_STRING(bytes.p));
+    const bool inv = (inverse != 0);
+
+    PyThreadState* thread = PyEval_SaveThread();
+    try {
+      parallel_for(W, N, [&](std::size_t r) {
+        mkt::adjust_values_into(
+            std::span<double>(out + r * N, N),
+            std::span<const double>(vals.data + r * N, N),
+            std::span<const double>(hq.data + r * N, N),
+            std::span<const double>(bq.data, N),
+            std::span<const std::int64_t>(hs.data + r * N, N),
+            std::span<const std::int64_t>(bs.data, N),
+            inv);
+      });
+    } catch (...) {
+      PyEval_RestoreThread(thread);
+      throw;
+    }
+    PyEval_RestoreThread(thread);
+    return matrix_array(bytes.p, W, N);
+  } catch (const std::bad_alloc&) {
+    return PyErr_NoMemory();
+  } catch (const std::exception& e) {
+    if (!PyErr_Occurred()) PyErr_SetString(PyExc_ValueError, e.what());
+    return nullptr;
+  }
+}
+
+// ---------------------------------------------------------------------------
+// 3. Shared Prepared Market Capsule (ZERO-COPY)
 // ---------------------------------------------------------------------------
 
 PyObject* sim_prepare_market(PyObject*, PyObject* args, PyObject* kwargs) {
@@ -1391,20 +1698,20 @@ PyObject* sim_prepare_market(PyObject*, PyObject* args, PyObject* kwargs) {
             &ret_obj, &mask_obj, &day_obj)) {
       return nullptr;
     }
-    const Float2DView rets(ret_obj, "returns");
-    const Mask2DView mask(mask_obj, "valid_mask");
-    const Int64_1DView days(day_obj, "trading_day_id");
-    if (mask.rows != rets.rows || mask.cols != rets.cols)
-      throw std::invalid_argument("valid_mask shape must match returns");
-    if (days.size != rets.rows)
-      throw std::invalid_argument("trading_day_id length must match returns rows");
 
     auto market = std::make_unique<SimMarket>();
-    market->n_times = rets.rows;
-    market->n_symbols = rets.cols;
-    market->returns.assign(rets.data, rets.data + rets.rows * rets.cols);
-    market->valid_mask.assign(mask.data, mask.data + mask.rows * mask.cols);
-    market->day_ids.assign(days.data, days.data + days.size);
+    market->returns_view.bind(ret_obj, "returns");
+    market->valid_mask_view.bind(mask_obj, "valid_mask");
+    market->day_ids_view.bind(day_obj, "trading_day_id");
+
+    if (market->valid_mask_view.rows != market->returns_view.rows ||
+        market->valid_mask_view.cols != market->returns_view.cols)
+      throw std::invalid_argument("valid_mask shape must match returns");
+    if (market->day_ids_view.size != market->returns_view.rows)
+      throw std::invalid_argument("trading_day_id length must match returns rows");
+
+    market->n_times = market->returns_view.rows;
+    market->n_symbols = market->returns_view.cols;
 
     PyObject* cap = PyCapsule_New(market.get(), kMarketCapsuleName, destroy_market_capsule);
     if (!cap) throw std::bad_alloc();
@@ -1471,7 +1778,7 @@ PyObject* sim_session_step(PyObject*, PyObject* args) {
     PyThreadState* thread = PyEval_SaveThread();
     try {
       session.step_chunk(
-          market.returns.data(), market.valid_mask.data(), market.day_ids.data(),
+          market.returns_data(), market.valid_mask_data(), market.day_ids_data(),
           fac.data, pub.data, sig.data, market.n_times);
     } catch (...) {
       PyEval_RestoreThread(thread);
@@ -1530,7 +1837,7 @@ PyObject* sim_run(PyObject*, PyObject* args, PyObject* kwargs) {
     PyThreadState* thread = PyEval_SaveThread();
     try {
       session.step_chunk(
-          market.returns.data(), market.valid_mask.data(), market.day_ids.data(),
+          market.returns_data(), market.valid_mask_data(), market.day_ids_data(),
           fac.data, pub.data, sig.data, market.n_times);
     } catch (...) {
       PyEval_RestoreThread(thread);
@@ -1601,7 +1908,7 @@ PyObject* sim_run_batch(PyObject*, PyObject* args, PyObject* kwargs) {
     try {
       parallel_for(count, market.n_times * market.n_symbols, [&](std::size_t i) {
         sessions[i]->step_chunk(
-            market.returns.data(), market.valid_mask.data(), market.day_ids.data(),
+            market.returns_data(), market.valid_mask_data(), market.day_ids_data(),
             items[i].fac.data, items[i].pub.data, items[i].sig.data, market.n_times);
       }, /*dynamic=*/true);
     } catch (...) {
