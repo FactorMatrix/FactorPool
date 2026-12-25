@@ -5,6 +5,8 @@
 #include "series_transforms.hpp"
 #include "unified_ops.hpp"
 #include "sim_engine.hpp"
+#include "data/native_store.hpp"
+#include "compute/compute_graph.hpp"
 
 static PyObject* compute_threads(PyObject*, PyObject*) {
   try { return PyLong_FromSize_t(fp::compute_threads()); }
@@ -87,6 +89,35 @@ static PyMethodDef methods[] = {
      "Feed a contiguous time chunk into an active streaming C++20 backtest session."},
     {"sim_session_finalize", sim_session_finalize, METH_VARARGS,
      "Finalize a streaming C++20 backtest session and return full performance, multi-horizon IC, and quantile metrics."},
+    // --- Full-Native C++20 Data Store & Reuse Engine (zero NumPy/Pandas) ---
+    {"native_dataset_from_long_table", kw_fn(factorpool::native_data::native_dataset_from_long_table), METH_VARARGS | METH_KEYWORDS,
+     "Ingest relational long-table columnar data directly into a shared read-only C++20 NativeDataset (zero NumPy/Pandas)."},
+    {"native_dataset_from_dense", kw_fn(factorpool::native_data::native_dataset_from_dense), METH_VARARGS | METH_KEYWORDS,
+     "Ingest dense columnar buffers directly into a shared read-only C++20 NativeDataset (zero NumPy/Pandas)."},
+    {"native_dataset_attach_pit", kw_fn(factorpool::native_data::native_dataset_attach_pit), METH_VARARGS | METH_KEYWORDS,
+     "Perform O(T+M) C++20 Point-in-Time financial as-of alignment (zero lookahead) directly onto a NativeDataset."},
+    {"native_dataset_consolidate", kw_fn(factorpool::native_data::native_dataset_consolidate), METH_VARARGS | METH_KEYWORDS,
+     "Perform C++20 multi-frequency OHLCV consolidation into a new NativeDataset without Python/NumPy."},
+    {"native_dataset_get_returns", factorpool::native_data::native_dataset_get_returns, METH_VARARGS,
+     "Lazily compute (once) and return raw float64 bytes of unified returns from a NativeDataset."},
+    {"native_dataset_get_field", factorpool::native_data::native_dataset_get_field, METH_VARARGS,
+     "Return raw float64 bytes of a field from a NativeDataset."},
+    {"native_dataset_export_fpcl", factorpool::native_data::native_dataset_export_fpcl, METH_VARARGS,
+     "Export a NativeDataset field as a CRC32-checked FPCL binary columnar frame for Redis caching."},
+    {"native_dataset_info", factorpool::native_data::native_dataset_info, METH_VARARGS,
+     "Inspect NativeDataset dimensions, memory footprint, refcount, and lazy derived cache state."},
+    {"native_engine_create", kw_fn(factorpool::compute::native_engine_create), METH_VARARGS | METH_KEYWORDS,
+     "Create a C++20 NativeEngine with structural CSE DAG compiler and memory-budgeted LRU FactorResultCache."},
+    {"native_engine_eval_batch", kw_fn(factorpool::compute::native_engine_eval_batch), METH_VARARGS | METH_KEYWORDS,
+     "Compile and evaluate a batch of factor expressions in C++20 with structural CSE and LRU caching (zero NumPy/Pandas)."},
+    {"native_engine_eval_and_backtest", kw_fn(factorpool::compute::native_engine_eval_and_backtest), METH_VARARGS | METH_KEYWORDS,
+     "Evaluate a batch of factor expressions with CSE + caching and run parallel C++20 SimSession backtests."},
+    {"native_engine_backtest_sweep", kw_fn(factorpool::compute::native_engine_backtest_sweep), METH_VARARGS | METH_KEYWORDS,
+     "Evaluate a single factor once (or hit cache) and sweep multiple backtest configs in parallel C++20."},
+    {"native_engine_stats", factorpool::compute::native_engine_stats, METH_VARARGS,
+     "Return NativeEngine telemetry (CSE dedup savings, op execution counts, cache hits/misses/evictions, memory usage)."},
+    {"native_engine_clear_cache", kw_fn(factorpool::compute::native_engine_clear_cache), METH_VARARGS | METH_KEYWORDS,
+     "Clear all cached factors or invalidate entries for a specific data_version."},
     {nullptr, nullptr, 0, nullptr}};
 
 static PyModuleDef module = {PyModuleDef_HEAD_INIT,

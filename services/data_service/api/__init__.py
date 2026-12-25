@@ -14,9 +14,8 @@ from factorpool.data_client.contract import (FIELDS, decode_tile, encode_tile, j
     pack_metadata, tile_key, tile_width, pack_value_page, unpack_value_page, axis_digest, field_dtype, FIELD_BLOCK_FORMAT)
 from factorpool.data_client.generated import data_pb2 as pb, data_pb2_grpc
 from ..postgres import transaction
-from ..postgres.market import PostgresMarketSource, MarketSnapshotNotFound
+from ..postgres.market import LONG_TABLE_STORAGE_FORMAT, PostgresMarketSource, MarketSnapshotNotFound
 from ..postgres.values import ValueStore
-from ..prepared_matrices import PreparedMatrices
 from ..data_handler import DataServiceHandler
 from ..redis_cache import Cache
 from factorpool.data.errors import FactorPoolComputeError
@@ -43,7 +42,7 @@ class DataService(data_pb2_grpc.DataServiceServicer):
         self.source = source or PostgresMarketSource(verify_reads=False)
         self.cache = cache or Cache()
         self.values = values or ValueStore()
-        self.prepared = prepared or PreparedMatrices(verify_reads=False)
+        self.prepared = prepared
         self.data_handler = data_handler or DataServiceHandler()
         self.token = os.environ.get("FACTORPOOL_INTERNAL_TOKEN", "")
         self.max_chunk = int(os.environ.get("FACTORPOOL_CACHE_CHUNK_MAX_BYTES", "4194304"))
@@ -71,8 +70,8 @@ class DataService(data_pb2_grpc.DataServiceServicer):
                     self._metadata.move_to_end(identity)
                     return found
         found = self.source.snapshot(identity or None)
-        if found['manifest'].get('storage_format') != FIELD_BLOCK_FORMAT:
-            raise ValueError('Only current field-blocks-v1 snapshots are available for research')
+        if found['manifest'].get('storage_format') != LONG_TABLE_STORAGE_FORMAT:
+            raise ValueError('Only current long-table-v2 snapshots are available for research')
         found["_axes_digest"] = axis_digest(found)
         with self._metadata_lock:
             self._metadata[found["snapshot_id"]] = found
@@ -262,7 +261,7 @@ class DataService(data_pb2_grpc.DataServiceServicer):
         redis_ok = bool(self.cache.call("ping")) if self.cache.enabled else None
         return pb.JsonReply(json=json_bytes(dict(status="UP", postgres="UP", redis="UP" if redis_ok else "DOWN" if self.cache.enabled else "DISABLED",
             degraded=self.cache.enabled and not redis_ok, stats=dict(self.stats), postgres_stats=dict(self.source.stats),
-            prepared_stats=dict(self.prepared.stats), redis_errors=self.cache.errors)))
+            prepared_stats=dict(self.prepared.stats) if self.prepared is not None else {}, redis_errors=self.cache.errors)))
 
     @endpoint
     def DataCatalog(self, request, context):

@@ -1,6 +1,13 @@
 """FactorPool research Indicator, Consolidator, decoupled factor computation, and C++20 backtest facade."""
 
 __all__ = [
+    "NativeDataset",
+    "NativeSession",
+    "Expr",
+    "field",
+    "const",
+    "ts",
+    "cs",
     "PythonIndicator",
     "IndicatorDataPoint",
     "BaseData",
@@ -34,6 +41,9 @@ __all__ = [
 
 
 def __getattr__(name):
+    if name in ("NativeDataset", "NativeSession", "Expr", "field", "const", "ts", "cs"):
+        from . import native_sdk
+        return getattr(native_sdk, name)
     # Keep the AST-only configuration CLI independent of scientific/native imports.
     if name == "PythonIndicator":
         from .entry import PythonIndicator
